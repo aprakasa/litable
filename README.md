@@ -2,15 +2,18 @@
 
 [![CI](https://github.com/aprakasa/litable/actions/workflows/ci.yml/badge.svg)](https://github.com/aprakasa/litable/actions/workflows/ci.yml)
 
-A fast, native SQLite viewer and editor for Windows, macOS and Linux. Litable is
-written in Rust with [GPUI](https://gpui.rs) and
-[gpui-kit](https://github.com/longbridge/gpui-kit), so there is no browser engine
-inside. SQLite itself is built in, and nothing else needs to be installed.
+A fast, native viewer and editor for **SQLite** files and **Cloudflare D1**
+databases, on Windows, macOS and Linux. Litable is written in Rust with
+[GPUI](https://gpui.rs) and [gpui-kit](https://github.com/longbridge/gpui-kit), so
+there is no browser engine inside. SQLite itself is built in, and nothing else
+needs to be installed.
 
 ![Litable showing a table of products](docs/screenshot.png)
 
 ## Features
 
+- **Open SQLite files and D1 databases** with the same table browser, editor and
+  queries. [What is different for D1](#cloudflare-d1)
 - **Browse** tables and views page by page, sort by any column, search every
   column at once, or write your own `WHERE` filter.
 - **Edit** cells, add rows and delete rows. The exact SQL is shown before
@@ -20,8 +23,6 @@ inside. SQLite itself is built in, and nothing else needs to be installed.
 - **Stay safe**: statements such as a `DELETE` without `WHERE` ask first, an open
   transaction is never lost silently, and read-only mode blocks every change.
 - **Export** tables and full query results to CSV, JSON or SQL.
-- **Work with Cloudflare D1** databases in the same way: browse, edit, query and
-  export. They open read-only.
 - **Follow changes** made by other programs with an automatic refresh, off by
   default.
 - **Inspect** columns, indexes, foreign keys and the SQL behind every object.
@@ -49,32 +50,14 @@ Linux needs a working Vulkan driver.
 
 ## Use
 
+### SQLite files
+
 Drop a database on the window, choose one from the menu, or pass it on the
 command line:
 
 ```sh
 litable shop.db
 ```
-
-| Shortcut | Action |
-| --- | --- |
-| `Ctrl+O` | Open a database |
-| `Ctrl+T` | New query |
-| `Ctrl+W` | Close the tab |
-| `Ctrl+Enter` | Run the selection or the statement at the cursor |
-| `Ctrl+Shift+Enter` | Run the whole script |
-| `Enter` or double-click | Edit the selected cell |
-| `Delete` | Delete the selected row |
-| `Ctrl+C` | Copy the selected cell |
-
-On macOS, use `Cmd` instead of `Ctrl`.
-
-Settings and query history are stored in `litable/settings.json` inside the
-configuration directory of your system: `%APPDATA%` on Windows,
-`~/Library/Application Support` on macOS and `~/.config` on Linux.
-
-Litable makes no network connections, except to Cloudflare when you open a D1
-database.
 
 ### Cloudflare D1
 
@@ -105,6 +88,32 @@ count moved, or once a minute to be sure.
 
 In query results, D1 rounds integers above 2<sup>53</sup> and shows `3.0` as `3`.
 Tables and their exports show the exact values.
+
+### Shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+O` | Open a database |
+| `Ctrl+T` | New query |
+| `Ctrl+W` | Close the tab |
+| `Ctrl+Tab`, `Ctrl+Shift+Tab` | Next or previous tab |
+| `F5` | Refresh |
+| `Ctrl+Enter` | Run the selection or the statement at the cursor |
+| `Ctrl+Shift+Enter` | Run the whole script |
+| `Enter` or double-click | Edit the selected cell |
+| `Delete` | Delete the selected row |
+| `Ctrl+C` | Copy the selected cell |
+
+On macOS, use `Cmd` instead of `Ctrl`, except for switching tabs.
+
+### Settings and privacy
+
+Settings and query history are stored in `litable/settings.json` inside the
+configuration directory of your system: `%APPDATA%` on Windows,
+`~/Library/Application Support` on macOS and `~/.config` on Linux.
+
+Litable makes no network connections, except to Cloudflare when you open a D1
+database.
 
 ## Build from source
 
