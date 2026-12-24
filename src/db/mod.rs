@@ -2,6 +2,7 @@
 //! without opening a window.
 
 pub mod schema;
+pub mod sql;
 pub mod value;
 
 use std::{
