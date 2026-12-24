@@ -217,6 +217,51 @@ impl Session {
     }
 }
 
+/// Notices that a D1 database changed without reading, and paying for, any rows.
+///
+/// SQLite counts the changes made through a connection, and D1 sends every
+/// client through the same one. Cloudflare does not promise this, and the count
+/// starts again when the database moves, so this can miss a change. Read the
+/// data now and then whatever the answer is.
+pub struct ChangeWatch {
+    count: i64,
+    /// How much one look moves the count, as D1 may keep its own records.
+    step: i64,
+}
+
+impl ChangeWatch {
+    /// `None` when there is nothing to compare, as with a file.
+    pub fn start(session: &Session) -> Option<Self> {
+        let first = Self::count(session)?;
+        let count = Self::count(session)?;
+        Some(Self {
+            count,
+            step: count.wrapping_sub(first),
+        })
+    }
+
+    /// Whether something changed since the last look.
+    pub fn changed(&mut self, session: &Session) -> bool {
+        let expected = self.count.wrapping_add(self.step);
+        let Some(count) = Self::count(session) else {
+            return true;
+        };
+        self.count = count;
+        count != expected
+    }
+
+    fn count(session: &Session) -> Option<i64> {
+        let Session::D1(client) = session else {
+            return None;
+        };
+        let answer = client.query("SELECT total_changes()", &[]).ok()?;
+        match answer.rows.first()?.first()? {
+            Value::Integer(count) => Some(*count),
+            _ => None,
+        }
+    }
+}
+
 /// Cancels database work running on another thread.
 #[derive(Clone, Default)]
 pub struct CancelToken(Arc<Mutex<CancelState>>);

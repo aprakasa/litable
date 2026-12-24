@@ -254,28 +254,40 @@ impl TableTab {
             .map(|column| column.name.clone());
         self.browse.sort = name.zip(direction);
         self.page = 0;
-        self.load(false, false, window, cx);
+        self.load(false, window, cx);
     }
 
     fn go_to(&mut self, page: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.page = page;
-        self.load(false, false, window, cx);
+        self.load(false, window, cx);
     }
 
     /// Reloads this page and counts the rows again.
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.load(true, false, window, cx);
+        self.load(true, window, cx);
     }
 
-    /// Reloads this page, but only touches the table if something changed.
-    pub fn refresh_quietly(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Reloads this page, but only touches the table if something changed. The
+    /// task ends when that is done.
+    pub fn refresh_quietly(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
         // Starting again would cancel work that is slower than the interval.
-        if !self.loading && !self.refreshing && !self.counting {
-            self.load(true, true, window, cx);
+        if self.loading || self.refreshing || self.counting {
+            return Task::ready(());
         }
+        self.start_loading(true, true, window, cx)
     }
 
-    fn load(&mut self, recount: bool, quiet: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn load(&mut self, recount: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_task = self.start_loading(recount, false, window, cx);
+    }
+
+    fn start_loading(
+        &mut self,
+        recount: bool,
+        quiet: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
         // An unfinished count is cancelled too, so it has to run again.
         let recount = recount || self.total.is_none();
         self.cancel.cancel();
@@ -298,7 +310,8 @@ impl TableTab {
         let browse = self.browse.clone();
         let page = self.page;
         let cancel = self.cancel.clone();
-        self.load_task = cx.spawn_in(window, async move |this, cx| {
+        let replaced = cancel.clone();
+        cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
                     with_reader(&database, &cancel, |session| {
@@ -308,10 +321,14 @@ impl TableTab {
                     })
                 })
                 .await;
+            // A newer load cancelled this one and shows its own result.
+            if replaced.is_cancelled() {
+                return;
+            }
             _ = this.update_in(cx, |this, window, cx| {
                 this.loaded(result, recount, quiet, window, cx);
             });
-        });
+        })
     }
 
     fn loaded(

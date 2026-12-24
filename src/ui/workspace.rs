@@ -7,9 +7,9 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, ExternalPaths, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
-    SharedString, Styled as _, Subscription, Task, Window,
+    AnyElement, App, AppContext as _, AsyncWindowContext, Context, Entity, ExternalPaths,
+    FocusHandle, Focusable, InteractiveElement as _, IntoElement, ParentElement as _,
+    PathPromptOptions, Render, SharedString, Styled as _, Subscription, Task, WeakEntity, Window,
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Selectable as _,
         Sizable as _, Theme, ThemeMode, TitleBar, WindowExt as _,
@@ -40,7 +40,7 @@ use super::{
 use crate::i18n::{self, Language, tr, tr_count};
 use crate::{
     db::{
-        Database,
+        ChangeWatch, Database,
         d1::{Address, Remote},
         schema::{ObjectKind, Schema},
         value::{format_bytes, quote_identifier},
@@ -80,6 +80,9 @@ struct WorkspaceTab {
 
 /// How often the open table can be refreshed, in seconds.
 const REFRESH_INTERVALS: [u64; 4] = [5, 10, 30, 60];
+/// The automatic refresh reads D1 at least this often, in seconds, even when
+/// nothing seems to have changed.
+const FULL_REFRESH: u64 = 60;
 
 pub struct Workspace {
     database: Option<Database>,
@@ -343,49 +346,94 @@ impl Workspace {
         let Some(seconds) = seconds else {
             return;
         };
-        self.refresh(window, cx);
         self.auto_refresh_task = cx.spawn_in(window, async move |this, cx| {
+            let mut watch: Option<ChangeWatch> = None;
+            let mut since_read = 0;
+            let mut read_tab = None;
             loop {
+                let Ok(target) = this.update_in(cx, |this, window, cx| {
+                    // A dialog may be about to change the row it was opened for.
+                    let idle = !window.has_active_dialog(cx);
+                    let database = this.database.clone().filter(|_| idle)?;
+                    Some((database, this.tabs.get(this.active).map(|tab| tab.id)))
+                }) else {
+                    return;
+                };
+                if let Some((database, tab)) = target {
+                    let mut unchanged = false;
+                    if since_read < FULL_REFRESH && tab == read_tab {
+                        let database = database.clone();
+                        let look = cx.background_spawn(async move {
+                            let changed = match (&mut watch, database.reader()) {
+                                (Some(watch), Ok(session)) => watch.changed(&session),
+                                _ => true,
+                            };
+                            (watch, changed)
+                        });
+                        let (looked, changed) = look.await;
+                        watch = looked;
+                        unchanged = !changed;
+                    }
+                    if !unchanged {
+                        if !Self::refresh_open(&this, database.clone(), cx).await {
+                            return;
+                        }
+                        // Last, because reading can move the count as well.
+                        watch = cx
+                            .background_spawn(async move {
+                                ChangeWatch::start(&database.reader().ok()?)
+                            })
+                            .await;
+                        since_read = 0;
+                        read_tab = tab;
+                    }
+                }
                 cx.background_executor()
                     .timer(Duration::from_secs(seconds))
                     .await;
-                let database = this.update_in(cx, |this, window, cx| {
-                    // A dialog may be about to change the row it was opened for.
-                    let idle = !window.has_active_dialog(cx);
-                    this.database.clone().filter(|_| idle)
-                });
-                let database = match database {
-                    Ok(Some(database)) => database,
-                    Ok(None) => continue,
-                    Err(_) => return,
-                };
-                let schema = cx
-                    .background_spawn(async move { Schema::load(&database.reader()?) })
-                    .await;
-                let refreshed = this.update_in(cx, |this, window, cx| match schema {
-                    Ok(schema) => {
-                        if *this.schema.borrow() != schema {
-                            this.set_schema(schema, window, cx);
-                        }
-                        let tab = this.tabs.get(this.active).map(|tab| &tab.view);
-                        if let Some(TabView::Table(table)) = tab {
-                            table.update(cx, |table, cx| table.refresh_quietly(window, cx));
-                        }
-                        true
-                    }
-                    // Trying again would only repeat the message.
-                    Err(error) => {
-                        this.auto_refresh = None;
-                        cx.notify();
-                        notify_error(&error.context(tr!("refresh.stopped")), window, cx);
-                        false
-                    }
-                });
-                if !matches!(refreshed, Ok(true)) {
-                    return;
-                }
+                since_read += seconds;
             }
         });
+    }
+
+    /// Reads the list of tables and the open table again. Returns `false` when
+    /// that failed and the automatic refresh has to stop.
+    async fn refresh_open(
+        this: &WeakEntity<Self>,
+        database: Database,
+        cx: &mut AsyncWindowContext,
+    ) -> bool {
+        let schema = cx
+            .background_spawn(async move { Schema::load(&database.reader()?) })
+            .await;
+        let table = this.update_in(cx, |this, window, cx| match schema {
+            Ok(schema) => {
+                if *this.schema.borrow() != schema {
+                    this.set_schema(schema, window, cx);
+                }
+                let tab = this.tabs.get(this.active).map(|tab| &tab.view);
+                Some(match tab {
+                    Some(TabView::Table(table)) => {
+                        table.update(cx, |table, cx| table.refresh_quietly(window, cx))
+                    }
+                    _ => Task::ready(()),
+                })
+            }
+            // Trying again would only repeat the message.
+            Err(error) => {
+                this.auto_refresh = None;
+                cx.notify();
+                notify_error(&error.context(tr!("refresh.stopped")), window, cx);
+                None
+            }
+        });
+        match table {
+            Ok(Some(table)) => {
+                table.await;
+                true
+            }
+            _ => false,
+        }
     }
 
     fn refresh_tables(&mut self, except: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {

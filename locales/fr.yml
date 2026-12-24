@@ -44,7 +44,7 @@ error.busy_mode: "Une requête est en cours ou une transaction est ouverte. Term
 refresh.automatically: "Actualiser automatiquement"
 refresh.off: "Désactivé"
 refresh.every: "Toutes les %{count} secondes"
-refresh.billed: "Cloudflare facture les lignes lues à chaque fois"
+refresh.billed: "Ne lit les lignes D1 qu’après un changement et une fois par minute"
 refresh.stopped: "L’actualisation automatique s’est arrêtée"
 
 # Cloudflare D1

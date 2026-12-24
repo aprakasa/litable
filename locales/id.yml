@@ -44,7 +44,7 @@ error.busy_mode: "Masih ada query berjalan atau transaksi terbuka. Selesaikan du
 refresh.automatically: "Segarkan otomatis"
 refresh.off: "Mati"
 refresh.every: "Setiap %{count} detik"
-refresh.billed: "Cloudflare menagih baris yang dibaca setiap kali"
+refresh.billed: "Baris D1 hanya dibaca setelah ada perubahan, dan sekali semenit"
 refresh.stopped: "Penyegaran otomatis berhenti"
 
 # Cloudflare D1

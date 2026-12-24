@@ -825,6 +825,19 @@ async fn shows_changes_made_elsewhere_only_with_automatic_refresh(cx: &mut TestA
         assert_eq!(super::grid::selected_row(table.read(cx)), Some(0));
     });
 
+    // While nothing changes, no rows are read, except once a minute.
+    let since = received();
+    for _ in 0..11 {
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+    }
+    let idle = server.statements.lock().unwrap()[since..].to_vec();
+    assert_eq!(idle, ["SELECT total_changes()"; 11]);
+    cx.executor().advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+    let last = server.statements.lock().unwrap()[since + 11..].to_vec();
+    assert!(last.iter().any(|sql| sql.contains("FROM \"products\"")));
+
     // A failure stops it instead of repeating the same message.
     super::super::db::d1::testing::API.set("http://127.0.0.1:1".into());
     cx.executor().advance_clock(Duration::from_secs(5));

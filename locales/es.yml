@@ -44,7 +44,7 @@ error.busy_mode: "Hay una consulta en ejecución o una transacción abierta. Ter
 refresh.automatically: "Actualizar automáticamente"
 refresh.off: "Desactivado"
 refresh.every: "Cada %{count} segundos"
-refresh.billed: "Cloudflare cobra las filas leídas cada vez"
+refresh.billed: "Solo lee filas de D1 tras un cambio y una vez por minuto"
 refresh.stopped: "Se detuvo la actualización automática"
 
 # Cloudflare D1

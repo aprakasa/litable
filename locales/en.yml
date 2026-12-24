@@ -44,7 +44,7 @@ error.busy_mode: "A query is still running or a transaction is open. Finish it b
 refresh.automatically: "Refresh automatically"
 refresh.off: "Off"
 refresh.every: "Every %{count} seconds"
-refresh.billed: "Cloudflare bills the rows read each time"
+refresh.billed: "Reads D1 rows only after a change, and once a minute"
 refresh.stopped: "Automatic refresh stopped"
 
 # Cloudflare D1

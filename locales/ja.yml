@@ -44,7 +44,7 @@ error.busy_mode: "クエリが実行中か、トランザクションが開い�
 refresh.automatically: "自動更新"
 refresh.off: "オフ"
 refresh.every: "%{count} 秒ごと"
-refresh.billed: "更新のたびに、読み取った行が Cloudflare の課金対象になります"
+refresh.billed: "D1 の行は変更があったときと 1 分に 1 回だけ読み取ります"
 refresh.stopped: "自動更新を停止しました"
 
 # Cloudflare D1
