@@ -1,0 +1,155 @@
+//! What is remembered between sessions: databases, queries, theme and language.
+
+use std::path::{Path, PathBuf};
+
+use gpui_kit::{App, BorrowAppContext as _, Global};
+use serde::{Deserialize, Serialize};
+
+use crate::i18n::Language;
+
+const MAX_RECENT: usize = 10;
+const MAX_HISTORY: usize = 200;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub recent: Vec<PathBuf>,
+    /// Newest query first.
+    pub history: Vec<String>,
+    /// `None` follows the system theme.
+    pub dark: Option<bool>,
+    pub language: Language,
+    /// Where to save. `None` keeps everything in memory, which tests rely on.
+    #[serde(skip)]
+    file: Option<PathBuf>,
+}
+
+impl Global for Settings {}
+
+impl Settings {
+    pub fn load() -> Self {
+        dirs::config_dir()
+            .map(|dir| Self::load_from(dir.join("litable").join("settings.json")))
+            .unwrap_or_default()
+    }
+
+    fn load_from(file: PathBuf) -> Self {
+        let mut settings = match std::fs::read(&file) {
+            Ok(json) => serde_json::from_slice(&json).unwrap_or_else(|error| {
+                // Keep the unreadable file, because the next save would replace it.
+                eprintln!("Could not read {}: {error}", file.display());
+                _ = std::fs::rename(&file, file.with_extension("json.invalid"));
+                Settings::default()
+            }),
+            Err(_) => Settings::default(),
+        };
+        settings.file = Some(file);
+        settings
+    }
+
+    /// Changes the settings and saves them right away.
+    pub fn update(cx: &mut App, change: impl FnOnce(&mut Settings)) {
+        cx.update_global::<Settings, _>(|settings, _| {
+            change(settings);
+            if let Err(error) = settings.save() {
+                eprintln!("Could not save the settings: {error:#}");
+            }
+        });
+    }
+
+    fn save(&self) -> anyhow::Result<()> {
+        let Some(file) = &self.file else {
+            return Ok(());
+        };
+        if let Some(directory) = file.parent() {
+            std::fs::create_dir_all(directory)?;
+        }
+        // Write to another file first, so a failure leaves the old settings intact.
+        let temporary = file.with_extension("json.tmp");
+        std::fs::write(&temporary, serde_json::to_vec_pretty(self)?)?;
+        std::fs::rename(temporary, file)?;
+        Ok(())
+    }
+
+    pub fn remember_database(&mut self, path: &Path) {
+        self.recent.retain(|other| other != path);
+        self.recent.insert(0, path.to_path_buf());
+        self.recent.truncate(MAX_RECENT);
+    }
+
+    pub fn forget_database(&mut self, path: &Path) {
+        self.recent.retain(|other| other != path);
+    }
+
+    pub fn remember_query(&mut self, sql: &str) {
+        let sql = sql.trim();
+        if sql.is_empty() {
+            return;
+        }
+        self.history.retain(|other| other != sql);
+        self.history.insert(0, sql.to_string());
+        self.history.truncate(MAX_HISTORY);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::testing::TempDatabase;
+
+    #[test]
+    fn settings_survive_a_restart() {
+        let temp = TempDatabase::new("");
+        let file = temp.file("config/settings.json");
+        let mut settings = Settings::load_from(file.clone());
+        settings.language = Language::Indonesian;
+        settings.dark = Some(true);
+        settings.remember_query("SELECT 1");
+        settings.save().unwrap();
+
+        let loaded = Settings::load_from(file);
+        assert_eq!(loaded.language, Language::Indonesian);
+        assert_eq!(loaded.dark, Some(true));
+        assert_eq!(loaded.history, ["SELECT 1"]);
+    }
+
+    #[test]
+    fn old_settings_without_a_language_still_load() {
+        let temp = TempDatabase::new("");
+        let file = temp.file("settings.json");
+        std::fs::write(&file, r#"{"recent": ["a.db"], "dark": null}"#).unwrap();
+        let settings = Settings::load_from(file);
+        assert_eq!(settings.recent, [Path::new("a.db")]);
+        assert_eq!(settings.language, Language::English);
+    }
+
+    #[test]
+    fn unreadable_settings_are_kept_aside() {
+        let temp = TempDatabase::new("");
+        let file = temp.file("settings.json");
+        std::fs::write(&file, "{ broken").unwrap();
+        let settings = Settings::load_from(file.clone());
+        assert!(settings.history.is_empty());
+        let kept = std::fs::read_to_string(temp.file("settings.json.invalid")).unwrap();
+        assert_eq!(kept, "{ broken");
+        settings.save().unwrap();
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn newest_entries_come_first_without_duplicates() {
+        let mut settings = Settings::default();
+        for sql in ["SELECT 1", "SELECT 2", " SELECT 1 ", "  "] {
+            settings.remember_query(sql);
+        }
+        assert_eq!(settings.history, ["SELECT 1", "SELECT 2"]);
+
+        for ix in 0..MAX_RECENT + 5 {
+            settings.remember_database(Path::new(&format!("{ix}.db")));
+        }
+        assert_eq!(settings.recent.len(), MAX_RECENT);
+        assert_eq!(settings.recent[0], Path::new("14.db"));
+        settings.forget_database(Path::new("14.db"));
+        assert_eq!(settings.recent[0], Path::new("13.db"));
+    }
+}
