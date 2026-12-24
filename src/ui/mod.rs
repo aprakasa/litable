@@ -1,4 +1,6 @@
+pub mod edit_dialog;
 pub mod grid;
+pub mod insert_dialog;
 pub mod row_panel;
 
 use std::path::PathBuf;
