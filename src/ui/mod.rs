@@ -8,6 +8,9 @@ pub mod sidebar;
 pub mod table_tab;
 pub mod workspace;
 
+#[cfg(test)]
+mod tests;
+
 use std::path::PathBuf;
 
 use anyhow::Result;
