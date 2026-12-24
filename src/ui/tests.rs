@@ -911,3 +911,50 @@ async fn automatic_refresh_also_watches_files(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(harness.cells(cx, 1), ["Coffee", "Milk"]);
 }
+
+#[gpui_kit::test]
+async fn scrolls_to_the_tab_that_is_shown(cx: &mut TestAppContext) {
+    let harness = Harness::new(cx).await;
+    let visible = |cx: &mut TestAppContext| {
+        // The menu appears one frame after the tabs stop fitting.
+        for _ in 0..3 {
+            harness.act(cx, |_, _| {});
+        }
+        harness.update(cx, |workspace, _, _| workspace.visible_tab_titles())
+    };
+    harness.act(cx, |window, cx| window.click("new-query", cx));
+    harness.act(cx, |window, _| assert!(window.try_find("more").is_none()));
+    for _ in 0..19 {
+        harness.act(cx, |window, cx| window.click("new-query", cx));
+    }
+    let titles = visible(cx);
+    assert_eq!(titles.last().unwrap(), "Query 20");
+    assert!(!titles.contains(&"Query 1".into()));
+
+    // From the last tab to the first and back.
+    harness.act(cx, |window, cx| window.press("ctrl-tab", cx));
+    assert_eq!(visible(cx)[0], "Query 1");
+    harness.act(cx, |window, cx| window.press("ctrl-shift-tab", cx));
+    assert_eq!(visible(cx).last().unwrap(), "Query 20");
+
+    // Closing the shown tab shows the one before it.
+    harness.act(cx, |window, cx| window.press("secondary-w", cx));
+    assert_eq!(visible(cx).last().unwrap(), "Query 19");
+
+    // The menu lists every tab.
+    harness.act(cx, |window, cx| window.click("more", cx));
+    harness.act(cx, |window, cx| {
+        window.press("down", cx);
+        window.press("enter", cx);
+    });
+    let active = harness.update(cx, |workspace, _, _| workspace.active_title());
+    assert_eq!(active, "Query 1");
+
+    // Closing the other tabs hides the menu again.
+    harness.act(cx, |window, cx| window.press("ctrl-tab", cx));
+    for _ in 0..17 {
+        harness.act(cx, |window, cx| window.press("secondary-w", cx));
+    }
+    assert_eq!(visible(cx).len(), 2);
+    harness.act(cx, |window, _| assert!(window.try_find("more").is_none()));
+}

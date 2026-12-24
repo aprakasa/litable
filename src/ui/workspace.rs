@@ -9,7 +9,8 @@ use anyhow::{Context as _, Result};
 use gpui_kit::{
     AnyElement, App, AppContext as _, AsyncWindowContext, Context, Entity, ExternalPaths,
     FocusHandle, Focusable, InteractiveElement as _, IntoElement, ParentElement as _,
-    PathPromptOptions, Render, SharedString, Styled as _, Subscription, Task, WeakEntity, Window,
+    PathPromptOptions, Render, ScrollHandle, SharedString, Styled as _, Subscription, Task,
+    WeakEntity, Window,
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Selectable as _,
         Sizable as _, Theme, ThemeMode, TitleBar, WindowExt as _,
@@ -91,6 +92,7 @@ pub struct Workspace {
     sidebar: Entity<ListState<Sidebar>>,
     tabs: Vec<WorkspaceTab>,
     active: usize,
+    tab_scroll: ScrollHandle,
     next_id: u64,
     next_query: usize,
     opening: bool,
@@ -133,6 +135,7 @@ impl Workspace {
             sidebar,
             tabs: vec![],
             active: 0,
+            tab_scroll: ScrollHandle::new(),
             next_id: 0,
             next_query: 1,
             opening: false,
@@ -596,7 +599,13 @@ impl Workspace {
         self.refresh_tables(Some(source), window, cx);
     }
 
+    /// Shows a tab and scrolls to it.
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab_scroll.scroll_to_item(ix);
+        self.select_tab(ix, window, cx);
+    }
+
+    fn select_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.active = ix;
         self.focus_active(window, cx);
         cx.notify();
@@ -649,8 +658,12 @@ impl Workspace {
             Settings::update(cx, |settings| settings.remember_query(&text));
         }
         self.tabs.remove(ix);
+        let was_active = self.active == ix;
         if self.active > ix || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
+        }
+        if was_active {
+            self.tab_scroll.scroll_to_item(self.active);
         }
         self.focus_active(window, cx);
         cx.notify();
@@ -1032,10 +1045,22 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tabs(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ids: Vec<_> = self.tabs.iter().map(|tab| tab.id).collect();
+        // Only the layout tells whether the tabs fit, so the menu that lists
+        // them follows one frame later. It takes some room from the tabs.
+        let overflows = |scroll: &ScrollHandle| scroll.max_offset().x > px(0.);
+        let has_menu = overflows(&self.tab_scroll);
+        cx.on_next_frame(window, move |this, _, cx| {
+            if overflows(&this.tab_scroll) != has_menu {
+                this.tab_scroll.scroll_to_item(this.active);
+                cx.notify();
+            }
+        });
         TabBar::new("workspace-tabs")
             .small()
+            .track_scroll(&self.tab_scroll)
+            .menu(has_menu)
             .children(self.tabs.iter().map(|tab| {
                 let id = tab.id;
                 Tab::new()
@@ -1059,8 +1084,9 @@ impl Workspace {
                 let position = ids
                     .get(*ix)
                     .and_then(|id| this.tabs.iter().position(|tab| tab.id == *id));
+                // The tab bar itself scrolls to a clicked tab.
                 if let Some(ix) = position {
-                    this.activate(ix, window, cx);
+                    this.select_tab(ix, window, cx);
                 }
             }))
     }
@@ -1097,7 +1123,12 @@ impl Workspace {
         }
     }
 
-    fn render_database(&self, database: &Database, cx: &mut Context<Self>) -> AnyElement {
+    fn render_database(
+        &self,
+        database: &Database,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let schema = self.schema.borrow();
         let count = |kind| schema.of_kind(kind).count() as u64;
         let counts = format!(
@@ -1127,7 +1158,7 @@ impl Workspace {
                                 v_flex()
                                     .size_full()
                                     .when(!self.tabs.is_empty(), |this| {
-                                        this.child(self.render_tabs(cx))
+                                        this.child(self.render_tabs(window, cx))
                                     })
                                     .child(div().flex_1().min_h_0().child(self.render_active(cx))),
                             ),
@@ -1183,9 +1214,9 @@ pub fn set_dark(dark: bool, window: Option<&mut Window>, cx: &mut App) {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match self.database.clone() {
-            Some(database) => self.render_database(&database, cx),
+            Some(database) => self.render_database(&database, window, cx),
             None => self.render_welcome(cx),
         };
         v_flex()
@@ -1247,6 +1278,26 @@ impl Workspace {
 
     pub fn tab_titles(&self) -> Vec<String> {
         self.tabs.iter().map(|tab| tab.title.to_string()).collect()
+    }
+
+    pub fn active_title(&self) -> String {
+        self.tabs[self.active].title.to_string()
+    }
+
+    /// The titles of the tabs that are not cut off by the tab bar.
+    pub fn visible_tab_titles(&self) -> Vec<String> {
+        let bar = self.tab_scroll.bounds();
+        let scrolled = self.tab_scroll.offset().x;
+        let visible = |ix: usize| {
+            self.tab_scroll.bounds_for_item(ix).is_some_and(|tab| {
+                tab.left() + scrolled >= bar.left() - px(1.)
+                    && tab.right() + scrolled <= bar.right() + px(1.)
+            })
+        };
+        let titles = self.tab_titles().into_iter().enumerate();
+        titles
+            .filter_map(|(ix, title)| visible(ix).then_some(title))
+            .collect()
     }
 
     pub fn active_table(&self) -> Option<Entity<TableTab>> {
