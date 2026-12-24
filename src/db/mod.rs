@@ -1,6 +1,7 @@
 //! The database layer. There is no UI code here, so everything can be tested
 //! without opening a window.
 
+pub mod d1;
 pub mod edit;
 pub mod export;
 pub mod query;
@@ -16,7 +17,7 @@ use std::{
 
 use crate::i18n::tr;
 use anyhow::{Context as _, Result, bail};
-use rusqlite::{Connection, InterruptHandle, OpenFlags};
+use rusqlite::{Connection, InterruptHandle, OpenFlags, params_from_iter, types::Value};
 
 /// How long to wait for a database locked by another process.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -43,14 +44,20 @@ pub fn message(error: &anyhow::Error) -> String {
     parts.join(": ")
 }
 
-/// An open SQLite file.
+/// An open database: a SQLite file, or one in Cloudflare D1.
 ///
 /// SQLite connections are cheap, so every operation opens its own. That way a
 /// slow query in one tab never holds up another tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Database {
-    path: PathBuf,
+    place: Place,
     read_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Place {
+    File(PathBuf),
+    D1(d1::Remote),
 }
 
 impl Database {
@@ -61,10 +68,13 @@ impl Database {
             bail!(tr!("error.file_not_found", path = path.display()));
         }
         let path = std::path::absolute(&path).unwrap_or(path);
-        let database = Self { path, read_only };
+        let database = Self {
+            place: Place::File(path),
+            read_only,
+        };
         database
             .reader()?
-            .query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
+            .rows("SELECT count(*) FROM sqlite_schema", &[])
             .with_context(|| tr!("error.not_a_database", name = database.name()))?;
         Ok(database)
     }
@@ -79,48 +89,131 @@ impl Database {
         Self::open(path, false)
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    /// A D1 database. It can only be read.
+    pub fn d1(remote: d1::Remote) -> Self {
+        Self {
+            place: Place::D1(remote),
+            read_only: true,
+        }
+    }
+
+    /// `None` when the database is not a file on this computer.
+    pub fn path(&self) -> Option<&Path> {
+        match &self.place {
+            Place::File(path) => Some(path),
+            Place::D1(_) => None,
+        }
+    }
+
+    /// `None` when the database is a file on this computer.
+    pub fn remote(&self) -> Option<&d1::Remote> {
+        match &self.place {
+            Place::File(_) => None,
+            Place::D1(remote) => Some(remote),
+        }
     }
 
     pub fn name(&self) -> String {
-        self.path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.path.display().to_string())
+        match &self.place {
+            Place::File(path) => path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string()),
+            Place::D1(remote) => remote.address.name.clone(),
+        }
+    }
+
+    /// Where the database is, for people to read.
+    pub fn location(&self) -> String {
+        match &self.place {
+            Place::File(path) => path.display().to_string(),
+            Place::D1(remote) => format!("Cloudflare D1 · {}", remote.address.name),
+        }
     }
 
     pub fn read_only(&self) -> bool {
         self.read_only
     }
 
+    /// D1 databases stay read-only.
     pub fn with_read_only(&self, read_only: bool) -> Self {
         Self {
-            path: self.path.clone(),
-            read_only,
+            place: self.place.clone(),
+            read_only: read_only || self.remote().is_some(),
         }
     }
 
-    /// A connection that follows this database's mode.
-    pub fn connect(&self) -> Result<Connection> {
+    /// A session that follows this database's mode.
+    pub fn connect(&self) -> Result<Session> {
+        let path = match &self.place {
+            Place::File(path) => path,
+            Place::D1(remote) => return Ok(Session::D1(d1::Client::new(remote.clone()))),
+        };
         let access = if self.read_only {
             OpenFlags::SQLITE_OPEN_READ_ONLY
         } else {
             OpenFlags::SQLITE_OPEN_READ_WRITE
         };
         let connection =
-            Connection::open_with_flags(&self.path, access | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-                .with_context(|| tr!("error.cannot_open", path = self.path.display()))?;
+            Connection::open_with_flags(path, access | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+                .with_context(|| tr!("error.cannot_open", path = path.display()))?;
         connection.busy_timeout(BUSY_TIMEOUT)?;
         connection.pragma_update(None, "foreign_keys", true)?;
-        Ok(connection)
+        Ok(Session::File(connection))
     }
 
-    /// A connection that is guaranteed not to change the database.
-    pub fn reader(&self) -> Result<Connection> {
-        let connection = self.connect()?;
-        connection.pragma_update(None, "query_only", true)?;
-        Ok(connection)
+    /// A session that is guaranteed not to change the database.
+    pub fn reader(&self) -> Result<Session> {
+        let session = self.connect()?;
+        if let Session::File(connection) = &session {
+            connection.pragma_update(None, "query_only", true)?;
+        }
+        Ok(session)
+    }
+}
+
+/// Something that runs SQL: a SQLite connection or the D1 API.
+pub enum Session {
+    File(Connection),
+    D1(d1::Client),
+}
+
+impl Session {
+    /// All rows of one query. Meant for small results, such as the schema.
+    pub fn rows(&self, sql: &str, parameters: &[Value]) -> Result<Vec<Vec<Value>>> {
+        match self {
+            Session::File(connection) => {
+                let mut statement = connection.prepare(sql)?;
+                let columns = statement.column_count();
+                Ok(statement
+                    .query_map(params_from_iter(parameters), |row| {
+                        (0..columns).map(|ix| row.get(ix)).collect()
+                    })?
+                    .collect::<rusqlite::Result<_>>()?)
+            }
+            Session::D1(client) => Ok(client.query(sql, parameters)?.rows),
+        }
+    }
+
+    /// Several queries at once, which costs D1 only one trip over the network.
+    pub fn batch(&self, queries: &[(&str, Vec<Value>)]) -> Result<Vec<Vec<Vec<Value>>>> {
+        match self {
+            Session::File(_) => queries
+                .iter()
+                .map(|(sql, parameters)| self.rows(sql, parameters))
+                .collect(),
+            Session::D1(client) => {
+                let answers = client.batch(queries)?;
+                Ok(answers.into_iter().map(|answer| answer.rows).collect())
+            }
+        }
+    }
+
+    pub fn in_transaction(&self) -> bool {
+        match self {
+            Session::File(connection) => !connection.is_autocommit(),
+            Session::D1(_) => false,
+        }
     }
 }
 
@@ -135,13 +228,16 @@ struct CancelState {
 }
 
 impl CancelToken {
-    /// Ties the token to a connection. Fails if it was already cancelled.
-    pub fn attach(&self, connection: &Connection) -> Result<()> {
+    /// Ties the token to a session. Fails if it was already cancelled.
+    pub fn attach(&self, session: &mut Session) -> Result<()> {
         let mut state = self.0.lock().unwrap();
         if state.cancelled {
             bail!(tr!("error.cancelled"));
         }
-        state.handle = Some(connection.get_interrupt_handle());
+        match session {
+            Session::File(connection) => state.handle = Some(connection.get_interrupt_handle()),
+            Session::D1(client) => client.set_cancel(self.clone()),
+        }
         Ok(())
     }
 
@@ -179,15 +275,32 @@ pub mod testing {
             ));
             std::fs::create_dir_all(&directory).unwrap();
             let database = Database::create(directory.join("test.db")).unwrap();
-            database.connect().unwrap().execute_batch(sql).unwrap();
-            Self {
+            let temp = Self {
                 database,
                 directory,
-            }
+            };
+            temp.connection().execute_batch(sql).unwrap();
+            temp
+        }
+
+        /// A plain connection, to prepare or check data.
+        pub fn connection(&self) -> Connection {
+            connection(self.database.connect())
+        }
+
+        pub fn path(&self) -> PathBuf {
+            self.database.path().unwrap().to_path_buf()
         }
 
         pub fn file(&self, name: &str) -> PathBuf {
             self.directory.join(name)
+        }
+    }
+
+    pub fn connection(session: Result<Session>) -> Connection {
+        match session.unwrap() {
+            Session::File(connection) => connection,
+            Session::D1(_) => panic!("not a file"),
         }
     }
 
@@ -200,7 +313,10 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::{testing::TempDatabase, *};
+    use super::{
+        testing::{TempDatabase, connection},
+        *,
+    };
 
     #[test]
     fn rejects_files_that_are_not_sqlite() {
@@ -214,11 +330,9 @@ mod tests {
     #[test]
     fn create_never_overwrites() {
         let temp = TempDatabase::new("CREATE TABLE a(x)");
-        assert!(Database::create(temp.database.path()).is_err());
+        assert!(Database::create(temp.path()).is_err());
         let count: i64 = temp
-            .database
-            .reader()
-            .unwrap()
+            .connection()
             .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 1);
@@ -228,10 +342,14 @@ mod tests {
     fn readers_and_read_only_databases_cannot_write() {
         let temp = TempDatabase::new("CREATE TABLE a(x)");
         let insert = "INSERT INTO a VALUES (1)";
-        assert!(temp.database.reader().unwrap().execute(insert, []).is_err());
+        assert!(
+            connection(temp.database.reader())
+                .execute(insert, [])
+                .is_err()
+        );
         let locked = temp.database.with_read_only(true);
-        assert!(locked.connect().unwrap().execute(insert, []).is_err());
-        assert!(temp.database.connect().unwrap().execute(insert, []).is_ok());
+        assert!(connection(locked.connect()).execute(insert, []).is_err());
+        assert!(temp.connection().execute(insert, []).is_ok());
     }
 
     #[test]
@@ -239,6 +357,6 @@ mod tests {
         let temp = TempDatabase::new("");
         let token = CancelToken::default();
         token.cancel();
-        assert!(token.attach(&temp.database.reader().unwrap()).is_err());
+        assert!(token.attach(&mut temp.database.reader().unwrap()).is_err());
     }
 }

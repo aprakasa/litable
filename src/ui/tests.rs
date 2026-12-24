@@ -6,7 +6,7 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Entity, TestAppContext, Window, WindowBounds,
     WindowOptions,
     component::{
-        ActiveTheme as _,
+        ActiveTheme as _, WindowExt as _,
         table::{ColumnSort, TableDelegate as _, TableSelection},
     },
     px, size,
@@ -15,7 +15,12 @@ use gpui_kit::{
 
 use super::workspace::Workspace;
 use crate::{
-    db::{export::Format, testing::TempDatabase, value::Cell},
+    db::{
+        d1::testing::{ACCOUNT, FakeCloudflare, TOKEN},
+        export::Format,
+        testing::TempDatabase,
+        value::Cell,
+    },
     i18n::Language,
     settings::Settings,
 };
@@ -40,7 +45,7 @@ impl Harness {
         // Database work uses real threads and files.
         cx.executor().allow_parking();
         let temp = TempDatabase::new(DATA);
-        let path = temp.database.path().to_path_buf();
+        let path = temp.path();
         cx.update(|cx| {
             gpui_kit::init(cx);
             super::bind_keys(cx);
@@ -190,9 +195,7 @@ impl Harness {
 
     fn count(&self, sql: &str) -> i64 {
         self.temp
-            .database
-            .reader()
-            .unwrap()
+            .connection()
             .query_row(sql, [], |row| row.get(0))
             .unwrap()
     }
@@ -471,9 +474,7 @@ async fn searches_and_moves_between_pages(cx: &mut TestAppContext) {
     let harness = Harness::new(cx).await;
     harness
         .temp
-        .database
-        .connect()
-        .unwrap()
+        .connection()
         .execute_batch(
             "INSERT INTO empty WITH RECURSIVE n(i) AS
              (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1200) SELECT i FROM n",
@@ -574,9 +575,9 @@ async fn a_file_that_is_not_a_database_keeps_the_open_one(cx: &mut TestAppContex
         .wait(cx, |workspace, _| !workspace.is_opening())
         .await;
     let open = harness.update(cx, |workspace, _, _| {
-        workspace.database().unwrap().path().to_path_buf()
+        workspace.database().unwrap().path().unwrap().to_path_buf()
     });
-    assert_eq!(open, harness.temp.database.path());
+    assert_eq!(open, harness.temp.path());
 }
 
 #[gpui_kit::test]
@@ -634,6 +635,155 @@ async fn remembers_the_theme_and_recent_databases(cx: &mut TestAppContext) {
         assert_eq!(cx.theme().is_dark(), !dark);
         let settings = cx.global::<Settings>();
         assert_eq!(settings.dark, Some(!dark));
-        assert_eq!(settings.recent, [harness.temp.database.path()]);
+        assert_eq!(settings.recent, [harness.temp.path()]);
     });
+}
+
+const D1_DATA: &str = "
+    CREATE TABLE products(id INTEGER PRIMARY KEY, name TEXT, price REAL, photo BLOB);
+    INSERT INTO products VALUES
+        (1, 'Coffee', 3.0, X'00FF'), (9007199254740993, 'Tea', 1.5, NULL);
+    CREATE TABLE numbers(n INTEGER);
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 700)
+    INSERT INTO numbers SELECT i FROM n;
+    CREATE TABLE _cf_KV(key TEXT);";
+
+/// Fills in the connection dialog and opens the database named "shop".
+async fn open_d1(harness: &Harness, cx: &mut TestAppContext) {
+    harness.act(cx, |window, cx| {
+        window.dispatch_action(Box::new(super::ConnectD1), cx);
+    });
+    harness.act(cx, |window, cx| {
+        window.click("d1-account", cx);
+        window.input(ACCOUNT, cx);
+        window.click("d1-token", cx);
+        window.input(TOKEN, cx);
+        window.click("connect-d1", cx);
+    });
+    harness.act(cx, |window, cx| window.click("d1-shop", cx));
+    harness
+        .wait(cx, |workspace, _| {
+            workspace
+                .database()
+                .is_some_and(|database| database.remote().is_some())
+        })
+        .await;
+}
+
+#[gpui_kit::test]
+async fn browses_a_d1_database_with_exact_values(cx: &mut TestAppContext) {
+    let harness = Harness::new(cx).await;
+    let server = FakeCloudflare::start(D1_DATA);
+    open_d1(&harness, cx).await;
+
+    harness.open_table(cx, "products").await;
+    assert_eq!(harness.cells(cx, 0), ["1", "9007199254740993"]);
+    assert_eq!(harness.cells(cx, 2), ["3.0", "1.5"]);
+    assert_eq!(harness.cells(cx, 3), ["BLOB (2 B)", "NULL"]);
+
+    // Nothing can be changed, not even by pressing the shortcuts.
+    harness.select_cell(cx, 0, 1);
+    harness.act(cx, |window, cx| window.press("delete", cx));
+    harness.update(cx, |workspace, window, cx| {
+        workspace.toggle_read_only(window, cx);
+        assert!(workspace.database().unwrap().read_only());
+    });
+    let received = server.statements.lock().unwrap().clone();
+    assert!(!received.is_empty());
+    assert!(received.iter().all(|sql| sql.starts_with("SELECT")));
+    // Only the address is remembered; the token goes to the password store.
+    cx.read(|cx| {
+        let settings = cx.global::<Settings>();
+        assert_eq!(settings.d1[0].name, "shop");
+        assert!(!serde_json::to_string(settings).unwrap().contains(TOKEN));
+    });
+    let saved = crate::secrets::load(ACCOUNT).unwrap().unwrap();
+    assert_eq!(saved.reveal(), TOKEN);
+}
+
+#[gpui_kit::test]
+async fn counts_a_large_d1_table_only_when_asked(cx: &mut TestAppContext) {
+    let harness = Harness::new(cx).await;
+    let server = FakeCloudflare::start(D1_DATA);
+    open_d1(&harness, cx).await;
+    harness.act(cx, |window, cx| window.click("object-numbers", cx));
+    harness.wait_for_first_cell(cx, 1).await;
+    let total = |harness: &Harness, cx: &mut TestAppContext| {
+        harness.update(cx, |workspace, _, cx| {
+            workspace.active_table().unwrap().read(cx).total()
+        })
+    };
+    let counted = || {
+        let statements = server.statements.lock().unwrap();
+        statements.iter().any(|sql| sql.contains("count(*) FROM"))
+    };
+    assert_eq!(total(&harness, cx), None);
+    assert!(!counted());
+
+    harness.act(cx, |window, cx| window.click("count-rows", cx));
+    harness
+        .wait(cx, |workspace, cx| {
+            workspace.active_table().unwrap().read(cx).total() == Some(700)
+        })
+        .await;
+    assert!(counted());
+
+    harness.update(cx, |workspace, window, cx| {
+        let table = workspace.active_table().unwrap();
+        table.update(cx, |table, cx| table.export(Format::Csv, window, cx));
+    });
+    let csv = harness.finish_export(cx, "numbers.csv").await;
+    assert!(csv.starts_with("n\n1\n2\n") && csv.ends_with("\n700\n"));
+}
+
+#[gpui_kit::test]
+async fn runs_only_reading_queries_on_d1(cx: &mut TestAppContext) {
+    let harness = Harness::new(cx).await;
+    let server = FakeCloudflare::start(D1_DATA);
+    open_d1(&harness, cx).await;
+    harness.act(cx, |window, cx| window.click("new-query", cx));
+
+    harness
+        .run_query(cx, "SELECT name FROM products", "secondary-enter")
+        .await;
+    let query = |harness: &Harness, cx: &mut TestAppContext| {
+        harness.update(cx, |workspace, _, cx| {
+            let query = workspace.active_query().unwrap();
+            let query = query.read(cx);
+            (query.result_table().is_some(), query.error().cloned())
+        })
+    };
+    assert_eq!(query(&harness, cx), (true, None));
+
+    harness
+        .run_query(
+            cx,
+            "WITH x AS (SELECT 1) DELETE FROM products WHERE id = 1",
+            "secondary-enter",
+        )
+        .await;
+    let expected = crate::i18n::tr!("d1.only_reads");
+    assert_eq!(query(&harness, cx), (false, Some(expected.into())));
+    let received = server.statements.lock().unwrap();
+    assert!(!received.iter().any(|sql| sql.contains("DELETE")));
+}
+
+#[gpui_kit::test]
+async fn a_rejected_token_is_explained_and_not_saved(cx: &mut TestAppContext) {
+    let harness = Harness::new(cx).await;
+    let _server = FakeCloudflare::start("");
+    harness.act(cx, |window, cx| {
+        window.dispatch_action(Box::new(super::ConnectD1), cx);
+    });
+    harness.act(cx, |window, cx| {
+        window.click("d1-account", cx);
+        window.input(ACCOUNT, cx);
+        window.click("d1-token", cx);
+        window.input("wrong", cx);
+        window.click("connect-d1", cx);
+    });
+    harness.act(cx, |window, cx| {
+        assert!(window.has_active_dialog(cx));
+    });
+    assert!(crate::secrets::load(ACCOUNT).unwrap().is_none());
 }

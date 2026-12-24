@@ -1,9 +1,9 @@
 //! Reads the list of objects and the structure of tables.
 
 use anyhow::{Context as _, Result};
-use rusqlite::{Connection, OptionalExtension as _};
+use rusqlite::types::Value;
 
-use super::value::quote_identifier;
+use super::{Session, value::quote_identifier};
 use crate::i18n::tr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -55,42 +55,72 @@ pub struct Schema {
 }
 
 impl Schema {
-    pub fn load(connection: &Connection) -> Result<Self> {
-        let objects = connection
-            .prepare(
-                "SELECT type, name, tbl_name, coalesce(sql, '') FROM sqlite_schema
-                 WHERE type IN ('table', 'view', 'index', 'trigger')
-                   AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'
-                 ORDER BY name COLLATE NOCASE",
+    pub fn load(session: &Session) -> Result<Self> {
+        // D1 keeps its own tables, which nobody else may read.
+        let visible = match session {
+            Session::File(_) => "name NOT LIKE 'sqlite\\_%' ESCAPE '\\'",
+            Session::D1(_) => {
+                "name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE '\\_cf\\_%' ESCAPE '\\'"
+            }
+        };
+        let objects: Vec<_> = session
+            .rows(
+                &format!(
+                    "SELECT type, name, tbl_name, coalesce(sql, '') FROM sqlite_schema
+                     WHERE type IN ('table', 'view', 'index', 'trigger') AND {visible}
+                     ORDER BY name COLLATE NOCASE"
+                ),
+                &[],
             )?
-            .query_map([], |row| {
-                let kind = match row.get_ref(0)?.as_str()? {
+            .iter()
+            .map(|row| SchemaObject {
+                kind: match text(&row[0]).as_str() {
                     "table" => ObjectKind::Table,
                     "view" => ObjectKind::View,
                     "index" => ObjectKind::Index,
                     _ => ObjectKind::Trigger,
-                };
-                Ok(SchemaObject {
-                    kind,
-                    name: row.get(1)?,
-                    table: row.get(2)?,
-                    sql: row.get(3)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-
-        let columns = objects
-            .iter()
-            .filter(|object| object.kind.has_rows())
-            .map(|object| {
-                // A broken view (its table was dropped) must not keep the whole
-                // database from opening.
-                let names = columns(connection, &object.name)
-                    .map(|columns| columns.into_iter().map(|column| column.name).collect())
-                    .unwrap_or_default();
-                (object.name.clone(), names)
+                },
+                name: text(&row[1]),
+                table: text(&row[2]),
+                sql: text(&row[3]),
             })
             .collect();
+
+        let mut columns: Vec<(String, Vec<String>)> = objects
+            .iter()
+            .filter(|object| object.kind.has_rows())
+            .map(|object| (object.name.clone(), vec![]))
+            .collect();
+        let every_column = session.rows(
+            &format!(
+                "SELECT object.name, info.name
+                 FROM (SELECT name FROM sqlite_schema
+                       WHERE type IN ('table', 'view') AND {visible}) AS object
+                 JOIN pragma_table_xinfo(object.name) AS info
+                 WHERE info.hidden <> 1 ORDER BY object.name, info.cid"
+            ),
+            &[],
+        );
+        match every_column {
+            Ok(rows) => {
+                for row in rows {
+                    let table = text(&row[0]);
+                    if let Some((_, names)) = columns.iter_mut().find(|(name, _)| *name == table) {
+                        names.push(text(&row[1]));
+                    }
+                }
+            }
+            // A broken view (its table was dropped) must not keep the whole
+            // database from opening, so every object gets its own chance.
+            Err(_) => {
+                for (table, names) in &mut columns {
+                    *names = session
+                        .rows(COLUMNS, &[Value::Text(table.clone())])
+                        .map(|rows| rows.iter().map(|row| text(&row[0])).collect())
+                        .unwrap_or_default();
+                }
+            }
+        }
         Ok(Self { objects, columns })
     }
 
@@ -161,43 +191,55 @@ pub struct TableInfo {
 }
 
 impl TableInfo {
-    pub fn load(connection: &Connection, name: &str) -> Result<Self> {
-        let (kind, sql) = connection
-            .query_row(
+    pub fn load(session: &Session, name: &str) -> Result<Self> {
+        let table = || Value::Text(name.to_string());
+        let results = session.batch(&[
+            (
                 "SELECT type, coalesce(sql, '') FROM sqlite_schema
                  WHERE name = ?1 AND type IN ('table', 'view')",
-                [name],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()?
-            .with_context(|| tr!("error.table_gone", name = name))?;
-        let kind = if kind == "view" {
-            ObjectKind::View
-        } else {
-            ObjectKind::Table
-        };
-
-        let columns = columns(connection, name)?;
-        // 'table', 'view', 'virtual' or 'shadow'.
-        let (list_type, without_rowid) = connection
-            .query_row(
+                vec![table()],
+            ),
+            (COLUMNS, vec![table()]),
+            // 'table', 'view', 'virtual' or 'shadow'.
+            (
                 "SELECT type, wr FROM pragma_table_list WHERE schema = 'main' AND name = ?1",
-                [name],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
-            )
-            .optional()?
-            .unwrap_or_default();
-        let row_key = (list_type == "table")
-            .then(|| row_key(&columns, without_rowid))
-            .flatten();
+                vec![table()],
+            ),
+            (
+                "SELECT list.name, list.\"unique\", coalesce(info.name, ?2)
+                 FROM pragma_index_list(?1) AS list JOIN pragma_index_info(list.name) AS info
+                 ORDER BY list.name, info.seqno",
+                vec![table(), Value::Text(tr!("object.expression"))],
+            ),
+            (
+                "SELECT id, \"table\", \"from\", \"to\", on_update, on_delete
+                 FROM pragma_foreign_key_list(?1) ORDER BY id, seq",
+                vec![table()],
+            ),
+        ])?;
+        let [object, columns, listed, indexes, foreign_keys] = &results[..] else {
+            unreachable!("one result per query");
+        };
+        let object = object
+            .first()
+            .with_context(|| tr!("error.table_gone", name = name))?;
+        let columns: Vec<_> = columns.iter().map(|row| column(row)).collect();
+        let row_key = listed
+            .first()
+            .filter(|row| text(&row[0]) == "table")
+            .and_then(|row| row_key(&columns, integer(&row[1]) != 0));
 
         Ok(Self {
             name: name.to_string(),
-            kind,
-            sql,
+            kind: if text(&object[0]) == "view" {
+                ObjectKind::View
+            } else {
+                ObjectKind::Table
+            },
+            sql: text(&object[1]),
             row_key,
-            indexes: indexes(connection, name)?,
-            foreign_keys: foreign_keys(connection, name)?,
+            indexes: group_indexes(indexes),
+            foreign_keys: group_foreign_keys(foreign_keys),
             columns,
         })
     }
@@ -232,76 +274,66 @@ fn row_key(columns: &[ColumnInfo], without_rowid: bool) -> Option<RowKey> {
         .then(|| RowKey::PrimaryKey(key.into_iter().map(|column| column.name.clone()).collect()))
 }
 
-fn columns(connection: &Connection, table: &str) -> Result<Vec<ColumnInfo>> {
-    // hidden: 0 normal, 1 hidden in a virtual table, 2 and 3 generated.
-    Ok(connection
-        .prepare(
-            "SELECT name, type, \"notnull\", dflt_value, pk, hidden
-             FROM pragma_table_xinfo(?1) WHERE hidden <> 1 ORDER BY cid",
-        )?
-        .query_map([table], |row| {
-            Ok(ColumnInfo {
-                name: row.get(0)?,
-                declared_type: row.get(1)?,
-                not_null: row.get(2)?,
-                default: row.get(3)?,
-                primary_key: row.get(4)?,
-                generated: row.get::<_, i64>(5)? != 0,
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()?)
+/// hidden: 0 normal, 1 hidden in a virtual table, 2 and 3 generated.
+const COLUMNS: &str = "SELECT name, type, \"notnull\", dflt_value, pk, hidden
+     FROM pragma_table_xinfo(?1) WHERE hidden <> 1 ORDER BY cid";
+
+/// One row of [`COLUMNS`].
+fn column(row: &[Value]) -> ColumnInfo {
+    ColumnInfo {
+        name: text(&row[0]),
+        declared_type: text(&row[1]),
+        not_null: integer(&row[2]) != 0,
+        default: optional_text(&row[3]),
+        primary_key: integer(&row[4]) as u32,
+        generated: integer(&row[5]) != 0,
+    }
 }
 
-fn indexes(connection: &Connection, table: &str) -> Result<Vec<IndexInfo>> {
-    let indexes = connection
-        .prepare("SELECT name, \"unique\" FROM pragma_index_list(?1) ORDER BY name")?
-        .query_map([table], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<rusqlite::Result<Vec<(String, bool)>>>()?;
-    indexes
-        .into_iter()
-        .map(|(name, unique)| {
-            let columns = connection
-                .prepare("SELECT coalesce(name, ?2) FROM pragma_index_info(?1) ORDER BY seqno")?
-                .query_map([&name, &tr!("object.expression")], |row| row.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            Ok(IndexInfo {
-                name,
-                unique,
-                columns,
-            })
+/// The rows hold one column of an index each, sorted by index.
+fn group_indexes(rows: &[Vec<Value>]) -> Vec<IndexInfo> {
+    rows.chunk_by(|a, b| a[0] == b[0])
+        .map(|rows| IndexInfo {
+            name: text(&rows[0][0]),
+            unique: integer(&rows[0][1]) != 0,
+            columns: rows.iter().map(|row| text(&row[2])).collect(),
         })
         .collect()
 }
 
-fn foreign_keys(connection: &Connection, table: &str) -> Result<Vec<ForeignKey>> {
-    let mut statement = connection.prepare(
-        "SELECT id, \"table\", \"from\", \"to\", on_update, on_delete
-         FROM pragma_foreign_key_list(?1) ORDER BY id, seq",
-    )?;
-    let mut rows = statement.query([table])?;
-    let mut keys: Vec<(i64, ForeignKey)> = Vec::new();
-    while let Some(row) = rows.next()? {
-        let id: i64 = row.get(0)?;
-        let column: String = row.get(2)?;
-        let reference: Option<String> = row.get(3)?;
-        if keys.last().is_none_or(|(last, _)| *last != id) {
-            keys.push((
-                id,
-                ForeignKey {
-                    columns: vec![],
-                    table: row.get(1)?,
-                    references: vec![],
-                    on_update: row.get(4)?,
-                    on_delete: row.get(5)?,
-                },
-            ));
-        }
-        if let Some((_, key)) = keys.last_mut() {
-            key.columns.push(column);
-            key.references.extend(reference);
-        }
+/// The rows hold one column of a foreign key each, sorted by key.
+fn group_foreign_keys(rows: &[Vec<Value>]) -> Vec<ForeignKey> {
+    rows.chunk_by(|a, b| a[0] == b[0])
+        .map(|rows| ForeignKey {
+            table: text(&rows[0][1]),
+            columns: rows.iter().map(|row| text(&row[2])).collect(),
+            // Without column names, the key points at the primary key.
+            references: rows
+                .iter()
+                .filter_map(|row| optional_text(&row[3]))
+                .collect(),
+            on_update: text(&rows[0][4]),
+            on_delete: text(&rows[0][5]),
+        })
+        .collect()
+}
+
+fn optional_text(value: &Value) -> Option<String> {
+    match value {
+        Value::Text(text) => Some(text.clone()),
+        _ => None,
     }
-    Ok(keys.into_iter().map(|(_, key)| key).collect())
+}
+
+fn text(value: &Value) -> String {
+    optional_text(value).unwrap_or_default()
+}
+
+fn integer(value: &Value) -> i64 {
+    match value {
+        Value::Integer(value) => *value,
+        _ => 0,
+    }
 }
 
 #[cfg(test)]

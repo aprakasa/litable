@@ -30,7 +30,6 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     px,
 };
-use rusqlite::Connection;
 
 use super::{
     CopyCell, CopyRow, QUERY_CONTEXT, RunAll, RunStatement, SECONDARY_ENTER, ToggleRowPanel,
@@ -44,7 +43,7 @@ use super::{
 use crate::i18n::{tr, tr_count};
 use crate::{
     db::{
-        CancelToken, Database,
+        CancelToken, Database, Session,
         export::{Format, Source},
         query::{self, Outcome, RESULT_LIMIT},
         sql,
@@ -70,6 +69,8 @@ struct ResultSet {
 struct Summary {
     statements: usize,
     changes: u64,
+    /// The rows D1 had to scan, which is what Cloudflare bills.
+    rows_read: Option<u64>,
     elapsed: Duration,
 }
 
@@ -84,8 +85,8 @@ struct Execution {
 pub struct QueryTab {
     database: Database,
     editor: Entity<EditorState>,
-    /// One connection for the life of the tab, so TEMP tables and transactions last.
-    connection: Arc<Mutex<Option<Connection>>>,
+    /// One session for the life of the tab, so TEMP tables and transactions last.
+    session: Arc<Mutex<Option<Session>>>,
     results: Vec<ResultSet>,
     selected: usize,
     summary: Option<Summary>,
@@ -134,7 +135,7 @@ impl QueryTab {
         Self {
             database,
             editor,
-            connection: Default::default(),
+            session: Default::default(),
             results: vec![],
             selected: 0,
             summary: None,
@@ -164,7 +165,7 @@ impl QueryTab {
 
     pub fn set_database(&mut self, database: Database, cx: &mut Context<Self>) {
         self.database = database;
-        self.connection = Default::default();
+        self.session = Default::default();
         cx.notify();
     }
 
@@ -238,13 +239,11 @@ impl QueryTab {
         cx.notify();
 
         let database = self.database.clone();
-        let connection = self.connection.clone();
+        let session = self.session.clone();
         let cancel = self.cancel.clone();
         self.task = cx.spawn_in(window, async move |this, cx| {
             let execution = cx
-                .background_spawn(
-                    async move { execute(&database, &connection, &cancel, &statements) },
-                )
+                .background_spawn(async move { execute(&database, &session, &cancel, &statements) })
                 .await;
             _ = this.update_in(cx, |this, window, cx| this.finished(execution, window, cx));
         });
@@ -299,16 +298,17 @@ impl QueryTab {
             sql: result.sql.clone(),
             parameters: vec![],
             table: "query_result".into(),
+            quoted: None,
         };
-        let connection = self.connection.clone();
-        // The query runs again on this tab's connection, so rows beyond the
+        let session = self.session.clone();
+        // The query runs again on this tab's session, so rows beyond the
         // display limit and TEMP tables are exported too.
         export_with_prompt(
             &self.database,
             source,
             format,
-            move |export| match &*connection.lock().unwrap() {
-                Some(connection) => export(connection),
+            move |export| match &*session.lock().unwrap() {
+                Some(session) => export(session),
                 None => anyhow::bail!(tr!("error.run_before_export")),
             },
             window,
@@ -561,7 +561,7 @@ impl QueryTab {
 /// Runs the statements one by one and stops at the first error.
 fn execute(
     database: &Database,
-    connection: &Mutex<Option<Connection>>,
+    session: &Mutex<Option<Session>>,
     cancel: &CancelToken,
     statements: &[String],
 ) -> Execution {
@@ -572,19 +572,20 @@ fn execute(
         wrote: false,
         in_transaction: false,
     };
-    let mut slot = connection.lock().unwrap();
+    let mut slot = session.lock().unwrap();
     let result = (|| -> Result<()> {
-        let connection = match &mut *slot {
-            Some(connection) => connection,
+        let session = match &mut *slot {
+            Some(session) => session,
             slot => slot.insert(database.connect()?),
         };
-        cancel.attach(connection)?;
+        cancel.attach(session)?;
         for statement in statements {
             // An interrupt only affects the query that is running at that moment.
             anyhow::ensure!(!cancel.is_cancelled(), tr!("error.cancelled"));
-            let outcome = query::run(connection, statement)?;
+            let outcome = query::run(session, statement)?;
             execution.summary.statements += 1;
             execution.summary.changes += outcome.changes;
+            execution.summary.rows_read = add(execution.summary.rows_read, outcome.rows_read);
             execution.summary.elapsed += outcome.elapsed;
             execution.wrote |= !outcome.read_only;
             if !outcome.columns.is_empty() {
@@ -615,10 +616,12 @@ fn execute(
             ),
         });
     }
-    execution.in_transaction = slot
-        .as_ref()
-        .is_some_and(|connection| !connection.is_autocommit());
+    execution.in_transaction = slot.as_ref().is_some_and(Session::in_transaction);
     execution
+}
+
+fn add(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    a.into_iter().chain(b).reduce(|a, b| a + b)
 }
 
 fn split(text: &str) -> Vec<String> {
@@ -651,6 +654,9 @@ fn summary_text(summary: &Summary, result: Option<&ResultSet>) -> String {
     }
     if summary.statements > 1 || parts.is_empty() {
         parts.push(tr_count!("count.statements", summary.statements as u64));
+    }
+    if let Some(rows) = summary.rows_read {
+        parts.push(tr_count!("count.read", rows));
     }
     parts.push(format_elapsed(summary.elapsed));
     parts.join(" · ")

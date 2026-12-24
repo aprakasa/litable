@@ -2,12 +2,13 @@
 
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use rusqlite::{Connection, params_from_iter, types::Value};
 
 use super::{
+    Session,
     schema::{RowKey, TableInfo},
-    value::{Cell, quote_identifier},
+    value::{Cell, parse_literal, quote_identifier},
 };
 use crate::i18n::tr;
 
@@ -47,23 +48,19 @@ impl Browse {
         }
         let search = self.search.trim();
         if !search.is_empty() {
-            let pattern = search
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_");
-            parameters.push(Value::Text(format!("%{pattern}%")));
+            // Not LIKE, because D1 only takes patterns of up to 50 bytes.
             let columns: Vec<_> = table
                 .columns
                 .iter()
                 .map(|column| {
                     format!(
-                        "CAST({} AS TEXT) LIKE ? ESCAPE '\\'",
+                        "instr(lower(CAST({} AS TEXT)), lower(?))",
                         quote_identifier(&column.name)
                     )
                 })
                 .collect();
             // One parameter per column, so they cannot clash with a `?1` in the filter.
-            parameters = vec![parameters[0].clone(); columns.len()];
+            parameters = vec![Value::Text(search.to_string()); columns.len()];
             conditions.push(format!("({})", columns.join(" OR ")));
         }
         if conditions.is_empty() {
@@ -73,15 +70,25 @@ impl Browse {
     }
 
     /// A SELECT for every matching row, without the extra key columns.
-    pub fn select(&self, table: &TableInfo) -> (String, Vec<Value>) {
-        self.build(table, "")
+    pub fn select(&self, table: &TableInfo, quoted: bool) -> (String, Vec<Value>) {
+        self.build(table, &[], quoted)
     }
 
-    fn build(&self, table: &TableInfo, prefix: &str) -> (String, Vec<Value>) {
-        let columns: Vec<_> = table
+    /// `quoted` asks for SQL literals instead of the values themselves.
+    fn build(&self, table: &TableInfo, key: &[String], quoted: bool) -> (String, Vec<Value>) {
+        let columns = table
             .columns
             .iter()
-            .map(|column| quote_identifier(&column.name))
+            .map(|column| quote_identifier(&column.name));
+        // The result columns have no alias, because ORDER BY would sort by that.
+        let columns: Vec<_> = key
+            .iter()
+            .cloned()
+            .chain(columns)
+            .map(|column| match quoted {
+                true => format!("quote({column})"),
+                false => column,
+            })
             .collect();
         let (conditions, parameters) = self.conditions(table);
         let mut order = Vec::new();
@@ -105,7 +112,7 @@ impl Browse {
             format!(" ORDER BY {}", order.join(", "))
         };
         let sql = format!(
-            "SELECT {prefix}{} FROM {}{conditions}{order}",
+            "SELECT {} FROM {}{conditions}{order}",
             columns.join(", "),
             quote_identifier(&table.name),
         );
@@ -118,10 +125,12 @@ pub struct Page {
     pub rows: Vec<Vec<Cell>>,
     /// The key of each row, parallel to `rows`. Empty when rows cannot be edited.
     pub keys: Vec<Vec<Value>>,
+    /// The rows D1 had to scan for this page. `None` for a file.
+    pub rows_read: Option<u64>,
 }
 
 pub fn load_page(
-    connection: &Connection,
+    session: &Session,
     table: &TableInfo,
     browse: &Browse,
     page: usize,
@@ -131,37 +140,67 @@ pub fn load_page(
         .as_ref()
         .map(RowKey::columns)
         .unwrap_or_default();
-    let prefix: String = key.iter().map(|column| format!("{column}, ")).collect();
-    let (sql, mut parameters) = browse.build(table, &prefix);
-    let sql = format!("{sql} LIMIT ? OFFSET ?");
-    parameters.push(Value::Integer(PAGE_SIZE as i64));
-    parameters.push(Value::Integer((page * PAGE_SIZE) as i64));
+    let quoted = matches!(session, Session::D1(_));
+    let (sql, parameters) = browse.build(table, &key, quoted);
+    let sql = format!("{sql} LIMIT {PAGE_SIZE} OFFSET {}", page * PAGE_SIZE);
 
-    let mut statement = connection.prepare(&sql)?;
-    let count = statement.column_count();
-    let mut rows = statement.query(params_from_iter(parameters))?;
     let mut page = Page::default();
-    while let Some(row) = rows.next()? {
-        if !key.is_empty() {
-            page.keys.push(
-                (0..key.len())
-                    .map(|ix| row.get(ix))
-                    .collect::<rusqlite::Result<_>>()?,
-            );
+    match session {
+        Session::File(connection) => {
+            let mut statement = connection.prepare(&sql)?;
+            let count = statement.column_count();
+            let mut rows = statement.query(params_from_iter(parameters))?;
+            while let Some(row) = rows.next()? {
+                if !key.is_empty() {
+                    page.keys.push(
+                        (0..key.len())
+                            .map(|ix| row.get(ix))
+                            .collect::<rusqlite::Result<_>>()?,
+                    );
+                }
+                page.rows.push(read_row(row, key.len()..count)?);
+            }
         }
-        page.rows.push(read_row(row, key.len()..count)?);
+        Session::D1(client) => {
+            let answer = client.query(&sql, &parameters)?;
+            page.rows_read = Some(answer.rows_read);
+            for row in &answer.rows {
+                let mut values = unquote(row)?;
+                let cells = values.split_off(key.len());
+                if !key.is_empty() {
+                    page.keys.push(values);
+                }
+                page.rows.push(cells.iter().map(Cell::from).collect());
+            }
+        }
     }
     Ok(page)
 }
 
-pub fn count_rows(connection: &Connection, table: &TableInfo, browse: &Browse) -> Result<u64> {
+/// Turns the SQL literals of a quoted query back into values.
+///
+/// D1 sends numbers as JavaScript does, which rounds large integers and drops
+/// the difference between `3` and `3.0`. Literals arrive exactly as stored.
+pub fn unquote(row: &[Value]) -> Result<Vec<Value>> {
+    row.iter()
+        .map(|value| match value {
+            Value::Text(literal) => parse_literal(literal),
+            _ => None,
+        })
+        .collect::<Option<_>>()
+        .with_context(|| tr!("d1.unexpected"))
+}
+
+pub fn count_rows(session: &Session, table: &TableInfo, browse: &Browse) -> Result<u64> {
     let (conditions, parameters) = browse.conditions(table);
     let sql = format!(
         "SELECT count(*) FROM {}{conditions}",
         quote_identifier(&table.name)
     );
-    let count: i64 = connection.query_row(&sql, params_from_iter(parameters), |row| row.get(0))?;
-    Ok(count as u64)
+    match session.rows(&sql, &parameters)?.first().map(|row| &row[..]) {
+        Some([Value::Integer(count)]) => Ok(*count as u64),
+        _ => Ok(0),
+    }
 }
 
 fn read_row(row: &rusqlite::Row, columns: std::ops::Range<usize>) -> rusqlite::Result<Vec<Cell>> {
@@ -180,10 +219,35 @@ pub struct Outcome {
     pub changes: u64,
     /// This statement cannot change the database.
     pub read_only: bool,
+    /// The rows D1 had to scan. `None` for a file.
+    pub rows_read: Option<u64>,
     pub elapsed: Duration,
 }
 
-pub fn run(connection: &Connection, sql: &str) -> Result<Outcome> {
+pub fn run(session: &Session, sql: &str) -> Result<Outcome> {
+    match session {
+        Session::File(connection) => run_on_file(connection, sql),
+        Session::D1(client) => {
+            let started = Instant::now();
+            let answer = client.query(sql, &[])?;
+            let rows = answer.rows.iter().take(RESULT_LIMIT);
+            Ok(Outcome {
+                sql: sql.to_string(),
+                rows: rows
+                    .map(|row| row.iter().map(Cell::from).collect())
+                    .collect(),
+                truncated: answer.rows.len() > RESULT_LIMIT,
+                columns: answer.columns,
+                changes: 0,
+                read_only: true,
+                rows_read: Some(answer.rows_read),
+                elapsed: started.elapsed(),
+            })
+        }
+    }
+}
+
+fn run_on_file(connection: &Connection, sql: &str) -> Result<Outcome> {
     let started = Instant::now();
     let total_before = total_changes(connection)?;
     let mut statement = connection.prepare(sql)?;
@@ -215,6 +279,7 @@ pub fn run(connection: &Connection, sql: &str) -> Result<Outcome> {
         truncated,
         changes: total_changes(connection)? - total_before,
         read_only,
+        rows_read: None,
         elapsed: started.elapsed(),
     })
 }
@@ -228,8 +293,8 @@ fn total_changes(connection: &Connection) -> Result<u64> {
 mod tests {
     use super::{super::testing::TempDatabase, *};
 
-    fn table(connection: &Connection, name: &str) -> TableInfo {
-        TableInfo::load(connection, name).unwrap()
+    fn table(session: &Session, name: &str) -> TableInfo {
+        TableInfo::load(session, name).unwrap()
     }
 
     #[test]

@@ -1,10 +1,11 @@
 //! Changes to a single row. Every change can be shown as SQL before it
 //! runs.
 
-use anyhow::{Context as _, Result, ensure};
-use rusqlite::{Connection, params_from_iter, types::Value};
+use anyhow::{Context as _, Result, bail, ensure};
+use rusqlite::{params_from_iter, types::Value};
 
 use super::{
+    Session,
     schema::{ColumnInfo, RowKey, TableInfo},
     value::{quote_identifier, value_literal},
 };
@@ -133,7 +134,10 @@ impl Edit {
     }
 
     /// Runs the change and makes sure it affects exactly one row.
-    pub fn apply(&self, connection: &mut Connection) -> Result<()> {
+    pub fn apply(&self, session: &mut Session) -> Result<()> {
+        let Session::File(connection) = session else {
+            bail!(tr!("d1.only_reads"));
+        };
         let (sql, values) = self.parts();
         let transaction = connection.transaction()?;
         let changed = transaction.execute(&sql, params_from_iter(values))?;
@@ -225,8 +229,11 @@ impl InputKind {
 mod tests {
     use super::{super::testing::TempDatabase, *};
 
-    fn count(connection: &Connection, sql: &str) -> i64 {
-        connection.query_row(sql, [], |row| row.get(0)).unwrap()
+    fn count(session: &Session, sql: &str) -> i64 {
+        match session.rows(sql, &[]).unwrap()[0][0] {
+            Value::Integer(count) => count,
+            _ => panic!("not a number"),
+        }
     }
 
     #[test]
@@ -269,7 +276,7 @@ mod tests {
         let info = TableInfo::load(&connection, "what?").unwrap();
         let key = vec![Value::Text("a".into()), Value::Integer(2)];
         let edit = Edit::update(&info, key, "z", Value::Text("new?".into())).unwrap();
-        assert_eq!(connection.execute(&edit.preview(), []).unwrap(), 1);
+        assert_eq!(temp.connection().execute(&edit.preview(), []).unwrap(), 1);
         assert_eq!(
             count(&connection, "SELECT y FROM \"what?\" WHERE z = 'new?'"),
             2

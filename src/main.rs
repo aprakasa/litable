@@ -3,6 +3,7 @@
 
 mod db;
 mod i18n;
+mod secrets;
 mod settings;
 mod ui;
 

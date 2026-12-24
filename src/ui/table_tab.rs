@@ -82,6 +82,9 @@ pub struct TableTab {
     page: usize,
     keys: Vec<Vec<Value>>,
     total: Option<u64>,
+    counting: bool,
+    /// The rows D1 had to scan for this page.
+    rows_read: Option<u64>,
     loading: bool,
     error: Option<SharedString>,
     show_row: bool,
@@ -154,6 +157,8 @@ impl TableTab {
             page: 0,
             keys: vec![],
             total: None,
+            counting: false,
+            rows_read: None,
             loading: false,
             error: None,
             show_row: false,
@@ -264,6 +269,7 @@ impl TableTab {
         let recount = recount || self.total.is_none();
         self.cancel.cancel();
         self.cancel = CancelToken::default();
+        self.counting = false;
         self.loading = true;
         if recount {
             self.total = None;
@@ -281,9 +287,9 @@ impl TableTab {
         self.load_task = cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    with_reader(&database, &cancel, |connection| {
-                        let info = TableInfo::load(connection, &name)?;
-                        let page = query::load_page(connection, &info, &browse, page)?;
+                    with_reader(&database, &cancel, |session| {
+                        let info = TableInfo::load(session, &name)?;
+                        let page = query::load_page(session, &info, &browse, page)?;
                         Ok((info, page))
                     })
                 })
@@ -321,6 +327,8 @@ impl TableTab {
             key.is_some() && key == self.keys.get(row)
         });
         self.keys = page.keys;
+        self.rows_read = page.rows_read;
+        let shown = page.rows.len();
         if self.info.as_ref() != Some(&info) {
             self.show_structure(&info, window, cx);
             self.info = Some(info);
@@ -352,15 +360,25 @@ impl TableTab {
                 table.scroll_to_row(0, cx);
             }
         });
-        if recount {
+        if !recount {
+            return;
+        }
+        if shown < PAGE_SIZE && (shown > 0 || self.page == 0) {
+            // The last page tells how many rows there are.
+            self.total = Some((self.page * PAGE_SIZE + shown) as u64);
+        } else if self.database.remote().is_none() {
             self.count(window, cx);
         }
+        // Counting makes D1 read, and bill, the whole table, so there it waits
+        // until the user asks.
     }
 
     fn count(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(info) = self.info.clone() else {
             return;
         };
+        self.counting = true;
+        cx.notify();
         let database = self.database.clone();
         let browse = self.browse.clone();
         // The same token: the next load stops this count as well.
@@ -368,12 +386,14 @@ impl TableTab {
         self.count_task = cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    with_reader(&database, &cancel, |connection| {
-                        query::count_rows(connection, &info, &browse)
+                    with_reader(&database, &cancel, |session| {
+                        query::count_rows(session, &info, &browse)
                     })
                 })
                 .await;
             _ = this.update_in(cx, |this, window, cx| {
+                this.counting = false;
+                cx.notify();
                 let Ok(total) = result else {
                     return;
                 };
@@ -383,7 +403,6 @@ impl TableTab {
                 if this.page > last {
                     this.go_to(last, window, cx);
                 }
-                cx.notify();
             });
         });
     }
@@ -556,11 +575,16 @@ impl TableTab {
         let Some(info) = &self.info else {
             return;
         };
-        let (sql, parameters) = self.browse.select(info);
+        let quoted = self.database.remote().is_some();
+        let (sql, parameters) = self.browse.select(info, quoted);
         let source = Source {
             sql,
             parameters,
             table: self.name.clone(),
+            quoted: quoted.then(|| {
+                let columns = info.columns.iter();
+                columns.map(|column| column.name.clone()).collect()
+            }),
         };
         let database = self.database.clone();
         export_with_prompt(
@@ -703,11 +727,27 @@ impl TableTab {
             .border_color(cx.theme().border)
             .text_sm()
             .text_color(cx.theme().muted_foreground)
-            .child(
-                div()
-                    .id("page-range")
-                    .child(page_label(self.page, shown, self.total)),
+            .child(div().id("page-range").child(page_label(
+                self.page,
+                shown,
+                self.total,
+                self.counting,
+            )))
+            .when(
+                self.total.is_none() && !self.counting && !self.loading,
+                |this| {
+                    this.child(
+                        Button::new("count-rows")
+                            .ghost()
+                            .xsmall()
+                            .label(tr!("table.count"))
+                            .on_click(cx.listener(|this, _, window, cx| this.count(window, cx))),
+                    )
+                },
             )
+            .when_some(self.rows_read, |this, rows| {
+                this.child(format!("· {}", tr_count!("count.read", rows)))
+            })
             .when(self.loading, |this| this.child(Spinner::new().small()))
             .child(div().flex_1())
             .child(
@@ -861,7 +901,7 @@ fn last_page(total: u64) -> usize {
     (total as usize).saturating_sub(1) / PAGE_SIZE
 }
 
-fn page_label(page: usize, shown: usize, total: Option<u64>) -> String {
+fn page_label(page: usize, shown: usize, total: Option<u64>, counting: bool) -> String {
     let first = (page * PAGE_SIZE) as u64;
     let range = match shown {
         0 => "0".to_string(),
@@ -877,7 +917,8 @@ fn page_label(page: usize, shown: usize, total: Option<u64>) -> String {
             range = range,
             total = tr_count!("count.rows", total)
         ),
-        None => tr!("table.range_counting", range = range),
+        None if counting => tr!("table.range_counting", range = range),
+        None => range,
     }
 }
 
@@ -943,9 +984,13 @@ mod tests {
 
     #[test]
     fn describes_the_visible_range() {
-        assert_eq!(page_label(0, 0, Some(0)), "0 of 0 rows");
-        assert_eq!(page_label(1, 500, Some(1200)), "501–1,000 of 1,200 rows");
-        assert_eq!(page_label(0, 500, None), "1–500, counting rows…");
+        assert_eq!(page_label(0, 0, Some(0), false), "0 of 0 rows");
+        assert_eq!(
+            page_label(1, 500, Some(1200), false),
+            "501–1,000 of 1,200 rows"
+        );
+        assert_eq!(page_label(0, 500, None, true), "1–500, counting rows…");
+        assert_eq!(page_label(0, 500, None, false), "1–500");
         assert_eq!(last_page(0), 0);
         assert_eq!(last_page(500), 0);
         assert_eq!(last_page(501), 1);

@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, ExternalPaths, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
@@ -26,8 +26,9 @@ use gpui_kit::{
 };
 
 use super::{
-    CloseTab, NewDatabase, NewQuery, NextTab, OpenDatabase, PreviousTab, Refresh,
+    CloseTab, ConnectD1, NewDatabase, NewQuery, NextTab, OpenDatabase, PreviousTab, Refresh,
     completion::SharedSchema,
+    d1_dialog::D1Dialog,
     notify_error, object_icon,
     query_tab::QueryTab,
     sidebar::Sidebar,
@@ -37,9 +38,11 @@ use crate::i18n::{self, Language, tr, tr_count};
 use crate::{
     db::{
         Database,
+        d1::{Address, Remote},
         schema::{ObjectKind, Schema},
         value::{format_bytes, quote_identifier},
     },
+    secrets,
     settings::Settings,
 };
 
@@ -74,7 +77,7 @@ struct WorkspaceTab {
 
 pub struct Workspace {
     database: Option<Database>,
-    file_size: u64,
+    file_size: Option<u64>,
     schema: SharedSchema,
     sidebar: Entity<ListState<Sidebar>>,
     tabs: Vec<WorkspaceTab>,
@@ -112,7 +115,7 @@ impl Workspace {
 
         Self {
             database: None,
-            file_size: 0,
+            file_size: None,
             schema: Default::default(),
             sidebar,
             tabs: vec![],
@@ -154,7 +157,7 @@ impl Workspace {
         let directory = self
             .database
             .as_ref()
-            .and_then(|database| database.path().parent())
+            .and_then(|database| database.path()?.parent())
             .map(Path::to_path_buf)
             .or_else(dirs::document_dir)
             .unwrap_or_default();
@@ -175,6 +178,25 @@ impl Workspace {
     pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let missing = (!path.exists()).then(|| path.clone());
         self.open_with(move || Database::open(path, false), missing, window, cx);
+    }
+
+    fn prompt_d1(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        let chosen = move |remote: Remote, window: &mut Window, cx: &mut App| {
+            _ = this.update(cx, |this, cx| {
+                this.open_with(move || Ok(Database::d1(remote)), None, window, cx);
+            });
+        };
+        D1Dialog::open(std::rc::Rc::new(chosen), window, cx);
+    }
+
+    /// Opens a D1 database from the recent list with the saved token.
+    fn open_d1(&mut self, address: Address, window: &mut Window, cx: &mut Context<Self>) {
+        let open = move || {
+            let token = secrets::load(&address.account)?.with_context(|| tr!("d1.no_token"))?;
+            Ok(Database::d1(Remote { address, token }))
+        };
+        self.open_with(open, None, window, cx);
     }
 
     /// `forget` is removed from the recent list if this fails.
@@ -231,7 +253,14 @@ impl Workspace {
         self.tabs.clear();
         self.active = 0;
         self.next_query = 1;
-        Settings::update(cx, |settings| settings.remember_database(database.path()));
+        Settings::update(cx, |settings| {
+            if let Some(path) = database.path() {
+                settings.remember_database(path);
+            }
+            if let Some(remote) = database.remote() {
+                settings.remember_d1(&remote.address);
+            }
+        });
         window.set_window_title(&format!("{} — Litable", database.name()));
         self.database = Some(database);
         self.set_schema(schema, cx);
@@ -242,8 +271,8 @@ impl Workspace {
         self.file_size = self
             .database
             .as_ref()
-            .and_then(|database| std::fs::metadata(database.path()).ok())
-            .map_or(0, |metadata| metadata.len());
+            .and_then(|database| std::fs::metadata(database.path()?).ok())
+            .map(|metadata| metadata.len());
         *self.schema.borrow_mut() = schema.clone();
         self.sidebar.update(cx, |sidebar, cx| {
             sidebar.delegate_mut().set_schema(schema);
@@ -286,10 +315,13 @@ impl Workspace {
         }
     }
 
-    fn toggle_read_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn toggle_read_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(database) = &self.database else {
             return;
         };
+        if database.remote().is_some() {
+            return;
+        }
         if self.has_busy_query(cx) {
             let error = anyhow::anyhow!(tr!("error.busy_mode"));
             notify_error(&error, window, cx);
@@ -548,7 +580,13 @@ impl Workspace {
         let current = self
             .database
             .as_ref()
-            .map(|database| database.path().to_path_buf());
+            .and_then(|database| database.path())
+            .map(Path::to_path_buf);
+        let current_d1 = self
+            .database
+            .as_ref()
+            .and_then(|database| database.remote())
+            .map(|remote| remote.address.clone());
         let dark = cx.theme().is_dark();
         let language_target = this.clone();
         TitleBar::new()
@@ -565,7 +603,8 @@ impl Workspace {
                         .dropdown_menu(move |menu, _, cx| {
                             let menu = menu
                                 .menu(tr!("workspace.open"), Box::new(OpenDatabase))
-                                .menu(tr!("workspace.create"), Box::new(NewDatabase));
+                                .menu(tr!("workspace.create"), Box::new(NewDatabase))
+                                .menu(tr!("d1.connect"), Box::new(ConnectD1));
                             let recent: Vec<_> = cx
                                 .global::<Settings>()
                                 .recent
@@ -573,31 +612,48 @@ impl Workspace {
                                 .filter(|path| Some(*path) != current.as_ref())
                                 .cloned()
                                 .collect();
-                            if recent.is_empty() {
+                            let recent_d1: Vec<_> = cx
+                                .global::<Settings>()
+                                .d1
+                                .iter()
+                                .filter(|address| Some(*address) != current_d1.as_ref())
+                                .cloned()
+                                .collect();
+                            if recent.is_empty() && recent_d1.is_empty() {
                                 return menu;
                             }
-                            recent.into_iter().fold(
-                                menu.separator()
-                                    .label(tr!("workspace.recent"))
-                                    .max_w(px(480.)),
-                                |menu, path| {
-                                    let this = this.clone();
-                                    menu.item(
-                                        PopupMenuItem::new(format!(
-                                            "{}  {}",
-                                            file_name(&path),
-                                            folder(&path)
-                                        ))
-                                        .on_click(
-                                            move |_, window, cx| {
+                            let menu =
+                                recent.into_iter().fold(
+                                    menu.separator()
+                                        .label(tr!("workspace.recent"))
+                                        .max_w(px(480.)),
+                                    |menu, path| {
+                                        let this = this.clone();
+                                        menu.item(
+                                            PopupMenuItem::new(format!(
+                                                "{}  {}",
+                                                file_name(&path),
+                                                folder(&path)
+                                            ))
+                                            .on_click(move |_, window, cx| {
                                                 _ = this.update(cx, |this, cx| {
                                                     this.open_path(path.clone(), window, cx);
                                                 });
-                                            },
-                                        ),
-                                    )
-                                },
-                            )
+                                            }),
+                                        )
+                                    },
+                                );
+                            recent_d1.into_iter().fold(menu, |menu, address| {
+                                let this = this.clone();
+                                menu.item(
+                                    PopupMenuItem::new(format!("{}  Cloudflare D1", address.name))
+                                        .on_click(move |_, window, cx| {
+                                            _ = this.update(cx, |this, cx| {
+                                                this.open_d1(address.clone(), window, cx);
+                                            });
+                                        }),
+                                )
+                            })
                         }),
                 ),
             )
@@ -608,6 +664,7 @@ impl Workspace {
                     .gap_1()
                     .when_some(self.database.as_ref(), |this, database| {
                         let locked = database.read_only();
+                        let remote = database.remote().is_some();
                         this.child(
                             Button::new("new-query")
                                 .ghost()
@@ -634,7 +691,10 @@ impl Workspace {
                                     tr!("workspace.writable")
                                 })
                                 .selected(locked)
-                                .tooltip(if locked {
+                                .disabled(remote)
+                                .tooltip(if remote {
+                                    tr!("d1.read_only")
+                                } else if locked {
                                     tr!("workspace.allow_changes")
                                 } else {
                                     tr!("workspace.block_changes")
@@ -686,6 +746,7 @@ impl Workspace {
     fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let recent = cx.global::<Settings>().recent.clone();
+        let recent_d1 = cx.global::<Settings>().d1.clone();
         v_flex()
             .size_full()
             .items_center()
@@ -730,7 +791,19 @@ impl Workspace {
                                     })),
                             ),
                     )
-                    .when(!recent.is_empty(), |this| {
+                    .child(
+                        h_flex().child(
+                            Button::new("welcome-d1")
+                                .outline()
+                                .icon(gpui_kit::assets::IconName::Cloud)
+                                .label(tr!("d1.connect"))
+                                .disabled(self.opening)
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.prompt_d1(window, cx)),
+                                ),
+                        ),
+                    )
+                    .when(!recent.is_empty() || !recent_d1.is_empty(), |this| {
                         this.child(
                             v_flex()
                                 .gap_1()
@@ -762,6 +835,28 @@ impl Workspace {
                                         )
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.open_path(path.clone(), window, cx);
+                                        }))
+                                }))
+                                .children(recent_d1.into_iter().map(|address| {
+                                    let id = format!("recent-d1-{}", address.name);
+                                    Button::new(SharedString::from(id))
+                                        .ghost()
+                                        .small()
+                                        .w_full()
+                                        .justify_start()
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .gap_2()
+                                                .child(
+                                                    div().flex_none().child(address.name.clone()),
+                                                )
+                                                .child(
+                                                    div().text_color(muted).child("Cloudflare D1"),
+                                                ),
+                                        )
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_d1(address.clone(), window, cx);
                                         }))
                                 })),
                         )
@@ -874,14 +969,12 @@ impl Workspace {
             )
             .child(
                 StatusBar::new()
-                    .left(
-                        div()
-                            .truncate()
-                            .child(database.path().display().to_string()),
-                    )
+                    .left(div().truncate().child(database.location()))
                     .right(counts)
-                    .right(format_bytes(self.file_size))
-                    .right(format!("SQLite {}", rusqlite::version())),
+                    .when_some(self.file_size, |this, size| {
+                        this.right(format_bytes(size))
+                            .right(format!("SQLite {}", rusqlite::version()))
+                    }),
             )
             .into_any_element()
     }
@@ -940,6 +1033,7 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &NewDatabase, window, cx| this.prompt_create(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &ConnectD1, window, cx| this.prompt_d1(window, cx)))
             .on_action(
                 cx.listener(|this, _: &NewQuery, window, cx| this.new_query_here(window, cx)),
             )

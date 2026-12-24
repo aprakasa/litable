@@ -1,4 +1,5 @@
 pub mod completion;
+pub mod d1_dialog;
 pub mod edit_dialog;
 pub mod grid;
 pub mod insert_dialog;
@@ -11,7 +12,7 @@ pub mod workspace;
 #[cfg(test)]
 mod tests;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use gpui_kit::{
@@ -21,7 +22,7 @@ use gpui_kit::{
 };
 
 use crate::db::{
-    CancelToken, Database,
+    CancelToken, Database, Session,
     export::{self, Format, Source},
 };
 use crate::i18n::tr_count;
@@ -31,6 +32,7 @@ gpui_kit::actions!(
     [
         OpenDatabase,
         NewDatabase,
+        ConnectD1,
         NewQuery,
         CloseTab,
         NextTab,
@@ -98,6 +100,7 @@ pub fn bind_keys(cx: &mut App) {
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
+        Cloud,
         Database,
         DatabasePlus,
         Download,
@@ -152,19 +155,20 @@ pub fn notify_error(error: &anyhow::Error, window: &mut Window, cx: &mut App) {
 
 /// Asks for a file location, then exports on a background thread.
 ///
-/// `run` is called on the background thread and provides the connection.
+/// `run` is called on the background thread and provides the session.
 pub fn export_with_prompt(
     database: &Database,
     source: Source,
     format: Format,
-    run: impl FnOnce(&dyn Fn(&rusqlite::Connection) -> Result<u64>) -> Result<u64> + Send + 'static,
+    run: impl FnOnce(&dyn Fn(&Session) -> Result<u64>) -> Result<u64> + Send + 'static,
     window: &mut Window,
     cx: &mut App,
 ) -> Task<()> {
     let directory = database
         .path()
-        .parent()
+        .and_then(Path::parent)
         .map(PathBuf::from)
+        .or_else(dirs::document_dir)
         .unwrap_or_default();
     let name = format!("{}.{}", file_name(&source.table), format.extension());
     let prompt = cx.prompt_for_new_path(&directory, Some(&name));
@@ -180,7 +184,7 @@ pub fn export_with_prompt(
         let result = cx
             .background_spawn({
                 let path = path.clone();
-                async move { run(&|connection| export::export(connection, &source, format, &path)) }
+                async move { run(&|session| export::export(session, &source, format, &path)) }
             })
             .await;
         _ = cx.update(|window, cx| match result {
@@ -193,15 +197,15 @@ pub fn export_with_prompt(
     })
 }
 
-/// Runs `work` with a read connection that can be cancelled.
+/// Runs `work` with a read session that can be cancelled.
 pub fn with_reader<R>(
     database: &Database,
     cancel: &CancelToken,
-    work: impl FnOnce(&rusqlite::Connection) -> Result<R>,
+    work: impl FnOnce(&Session) -> Result<R>,
 ) -> Result<R> {
-    let connection = database.reader()?;
-    cancel.attach(&connection)?;
-    work(&connection)
+    let mut session = database.reader()?;
+    cancel.attach(&mut session)?;
+    work(&session)
 }
 
 /// Replaces characters that are not allowed in file names.

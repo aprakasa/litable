@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use gpui_kit::{App, BorrowAppContext as _, Global};
 use serde::{Deserialize, Serialize};
 
-use crate::i18n::Language;
+use crate::{db::d1::Address, i18n::Language};
 
 const MAX_RECENT: usize = 10;
 const MAX_HISTORY: usize = 200;
@@ -14,6 +14,8 @@ const MAX_HISTORY: usize = 200;
 #[serde(default)]
 pub struct Settings {
     pub recent: Vec<PathBuf>,
+    /// Recent Cloudflare D1 databases. Their tokens are kept elsewhere.
+    pub d1: Vec<Address>,
     /// Newest query first.
     pub history: Vec<String>,
     /// `None` follows the system theme.
@@ -81,6 +83,16 @@ impl Settings {
         self.recent.retain(|other| other != path);
     }
 
+    pub fn remember_d1(&mut self, address: &Address) {
+        self.d1.retain(|other| other.id != address.id);
+        self.d1.insert(0, address.clone());
+        self.d1.truncate(MAX_RECENT);
+    }
+
+    pub fn forget_d1_account(&mut self, account: &str) {
+        self.d1.retain(|other| other.account != account);
+    }
+
     pub fn remember_query(&mut self, sql: &str) {
         let sql = sql.trim();
         if sql.is_empty() {
@@ -121,6 +133,22 @@ mod tests {
         let settings = Settings::load_from(file);
         assert_eq!(settings.recent, [Path::new("a.db")]);
         assert_eq!(settings.language, Language::English);
+    }
+
+    #[test]
+    fn remembers_d1_databases_until_the_account_is_forgotten() {
+        let address = |account: &str, id: &str| Address {
+            account: account.into(),
+            id: id.into(),
+            name: "shop".into(),
+        };
+        let mut settings = Settings::default();
+        for address in [address("a", "1"), address("b", "2"), address("a", "1")] {
+            settings.remember_d1(&address);
+        }
+        assert_eq!(settings.d1, [address("a", "1"), address("b", "2")]);
+        settings.forget_d1_account("a");
+        assert_eq!(settings.d1, [address("b", "2")]);
     }
 
     #[test]

@@ -67,6 +67,12 @@ impl Cell {
     }
 }
 
+impl From<&Value> for Cell {
+    fn from(value: &Value) -> Self {
+        ValueRef::from(value).into()
+    }
+}
+
 impl From<ValueRef<'_>> for Cell {
     fn from(value: ValueRef<'_>) -> Self {
         match value {
@@ -122,6 +128,28 @@ pub fn sql_literal(value: ValueRef<'_>) -> String {
         ValueRef::Text(bytes) => quote_text(&String::from_utf8_lossy(bytes)),
         ValueRef::Blob(bytes) => format!("X'{}'", hex(bytes)),
     }
+}
+
+/// Reads what SQLite's `quote()` returns. `None` when it is something else.
+pub fn parse_literal(literal: &str) -> Option<Value> {
+    if literal == "NULL" {
+        return Some(Value::Null);
+    }
+    if let Some(text) = literal.strip_prefix('\'') {
+        return Some(Value::Text(text.strip_suffix('\'')?.replace("''", "'")));
+    }
+    if let Some(digits) = literal.strip_prefix("X'") {
+        let digits = digits.strip_suffix('\'')?.as_bytes();
+        return digits
+            .chunks(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+            .collect::<Option<_>>()
+            .map(Value::Blob);
+    }
+    if let Ok(value) = literal.parse() {
+        return Some(Value::Integer(value));
+    }
+    literal.parse().ok().map(Value::Real)
 }
 
 pub fn value_literal(value: &Value) -> String {
@@ -196,6 +224,32 @@ mod tests {
         let preview = Cell::Text("a\nb".repeat(200)).preview();
         assert_eq!(preview.chars().count(), PREVIEW_CHARS + 1);
         assert!(!preview.contains('\n') && preview.ends_with('…'));
+    }
+
+    #[test]
+    fn reads_back_what_quote_returns() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        for value in [
+            Value::Null,
+            Value::Integer(9_007_199_254_740_993),
+            Value::Integer(i64::MIN),
+            Value::Real(3.0),
+            Value::Real(0.1),
+            Value::Real(-1.5e300),
+            Value::Real(f64::INFINITY),
+            Value::Text("it's 'quoted'".into()),
+            Value::Text("'".into()),
+            Value::Text("123".into()),
+            Value::Text(String::new()),
+            Value::Blob(vec![0, 255, 16]),
+            Value::Blob(vec![]),
+        ] {
+            let literal: String = connection
+                .query_row("SELECT quote(?)", [&value], |row| row.get(0))
+                .unwrap();
+            assert_eq!(parse_literal(&literal), Some(value), "{literal}");
+        }
+        assert_eq!(parse_literal("oops"), None);
     }
 
     #[test]
