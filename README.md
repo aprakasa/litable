@@ -93,7 +93,9 @@ Litable only sends D1 statements that read, even if the token allows more.
 Cloudflare bills by the number of rows a query reads, so that number is shown
 below every result, and large tables are only counted when you ask for it.
 Searching every column reads the whole table. D1 does not announce changes, so
-press `F5` or turn on the automatic refresh; each refresh is billed as well.
+press `F5` or turn on the automatic refresh. That one first asks D1 for its count
+of changes, which reads no rows, and only reads the open table again when the
+count moved, or once a minute to be sure.
 
 In query results, D1 rounds integers above 2<sup>53</sup> and shows `3.0` as `3`.
 Tables and their exports show the exact values.
