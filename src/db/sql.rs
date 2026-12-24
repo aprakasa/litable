@@ -179,6 +179,70 @@ pub fn risk(statement: &str) -> Option<Risk> {
     }
 }
 
+/// PRAGMA commands that only look something up.
+const READING_PRAGMAS: [&str; 9] = [
+    "FOREIGN_KEY_CHECK",
+    "FOREIGN_KEY_LIST",
+    "INDEX_INFO",
+    "INDEX_LIST",
+    "INDEX_XINFO",
+    "QUICK_CHECK",
+    "TABLE_INFO",
+    "TABLE_LIST",
+    "TABLE_XINFO",
+];
+
+/// Whether this is a single statement that certainly does not write.
+///
+/// SQLite itself answers this for files. D1 has no such check, so anything this
+/// scanner is not sure about counts as writing.
+pub fn only_reads(sql: &str) -> bool {
+    // SQLite reads `$name(…)` as one variable, whatever is between the
+    // parentheses, and skips a byte order mark. This scanner does neither, so
+    // both could hide a statement from it.
+    let misread =
+        |(range, _): (Range<usize>, _)| sql[range].starts_with(['$', '@', '#', ':', '\u{feff}']);
+    if statements(sql).len() != 1 || tokens(sql).any(misread) {
+        return false;
+    }
+    let mut depth = 0;
+    // The words outside parentheses. CTEs are inside them and can only read.
+    let words: Vec<String> = tokens(sql)
+        .filter_map(|(range, token)| {
+            match &sql[range] {
+                "(" => depth += 1,
+                ")" => depth -= 1,
+                _ => {}
+            }
+            match token {
+                Token::Word(word) if depth == 0 => Some(word.to_ascii_uppercase()),
+                _ => None,
+            }
+        })
+        .collect();
+    let mut words = words.iter().map(String::as_str);
+    match words.next() {
+        Some("SELECT" | "VALUES") => true,
+        Some("WITH") => words
+            .find(|word| {
+                matches!(
+                    *word,
+                    "SELECT" | "VALUES" | "INSERT" | "REPLACE" | "UPDATE" | "DELETE"
+                )
+            })
+            .is_some_and(|word| matches!(word, "SELECT" | "VALUES")),
+        // EXPLAIN runs nothing, except that some PRAGMAs act while being prepared.
+        Some("EXPLAIN") => words.all(|word| word != "PRAGMA"),
+        Some("PRAGMA") => {
+            words
+                .next()
+                .is_some_and(|name| READING_PRAGMAS.contains(&name))
+                && !tokens(sql).any(|(range, _)| &sql[range] == "=")
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,6 +311,43 @@ mod tests {
             "ALTER TABLE a ADD COLUMN b",
         ] {
             assert!(risk(sql).is_none(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn recognizes_statements_that_only_read() {
+        for sql in [
+            "SELECT 1",
+            " -- note\n select replace(a, 'x', 'y') FROM t; ",
+            "VALUES (1), (2)",
+            "WITH a AS (SELECT 1), b(x) AS (SELECT 2) SELECT * FROM a, b",
+            "EXPLAIN QUERY PLAN DELETE FROM a",
+            "PRAGMA table_info(\"delete\")",
+            "SELECT ';DROP TABLE a'",
+            "SELECT data ->> '$.a:b', price$ FROM a",
+        ] {
+            assert!(only_reads(sql), "{sql}");
+        }
+        for sql in [
+            "",
+            "DELETE FROM a",
+            "WITH x AS (SELECT 1) DELETE FROM a WHERE id = 1",
+            "WITH x AS (SELECT 1) INSERT INTO a SELECT * FROM x",
+            "WITH x AS (SELECT 1) REPLACE INTO a SELECT * FROM x",
+            "SELECT 1; DELETE FROM a",
+            "SELECT * FROM a WHERE (1\n) ; DELETE FROM a; --\n)",
+            "PRAGMA user_version = 5",
+            "PRAGMA optimize",
+            "EXPLAIN PRAGMA user_version = 5",
+            "VACUUM",
+            "CREATE TABLE a(x)",
+            "(DELETE FROM a)",
+            "SELECT $a('); DELETE FROM a; --')",
+            "SELECT @a('); DELETE FROM a; --')",
+            "SELECT :a('); DELETE FROM a; --')",
+            "WITH x AS (SELECT 1) \u{feff}INSERT INTO a SELECT * FROM x",
+        ] {
+            assert!(!only_reads(sql), "{sql}");
         }
     }
 }
