@@ -22,6 +22,8 @@ inside. SQLite itself is built in, and nothing else needs to be installed.
 - **Export** tables and full query results to CSV, JSON or SQL.
 - **Look into Cloudflare D1** databases with the same table browser, queries and
   exports. They are always read-only.
+- **Follow changes** made by other programs with an automatic refresh, off by
+  default.
 - **Inspect** columns, indexes, foreign keys and the SQL behind every object.
 - Light and dark themes, in **English**, **Indonesian**, **Spanish**,
   **French**, **Brazilian Portuguese**, **Simplified Chinese** and **Japanese**.
@@ -90,7 +92,8 @@ databases.
 Litable only sends D1 statements that read, even if the token allows more.
 Cloudflare bills by the number of rows a query reads, so that number is shown
 below every result, and large tables are only counted when you ask for it.
-Searching every column reads the whole table.
+Searching every column reads the whole table. D1 does not announce changes, so
+press `F5` or turn on the automatic refresh; each refresh is billed as well.
 
 In query results, D1 rounds integers above 2<sup>53</sup> and shows `3.0` as `3`.
 Tables and their exports show the exact values.
