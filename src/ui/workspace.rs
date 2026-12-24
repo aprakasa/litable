@@ -387,7 +387,7 @@ impl Workspace {
                     TabEvent::DataChanged => this.data_changed(id, window, cx),
                 },
             );
-        let title = format!("Query {}", self.next_query).into();
+        let title = tr!("workspace.query_title", number = self.next_query).into();
         self.next_query += 1;
         self.add_tab(
             title,
@@ -613,7 +613,7 @@ impl Workspace {
                                 .ghost()
                                 .small()
                                 .icon(IconName::Plus)
-                                .label("Query")
+                                .label(tr!("workspace.query"))
                                 .tooltip_with_action(tr!("workspace.new_query"), &NewQuery, None)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.new_query_here(window, cx);
