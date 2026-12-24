@@ -61,7 +61,7 @@ Homepage: https://github.com/aprakasa/litable
 Section: database
 Priority: optional
 Depends: $libraries, libvulkan1
-Description: A fast, native SQLite viewer and editor
+Description: A fast, native SQLite and Cloudflare D1 viewer and editor
 CONTROL
     dpkg-deb --build --root-owner-group "$root" "dist/$package.deb"
 }

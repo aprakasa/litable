@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=Litable
-Comment=View and edit SQLite databases
-Comment[id]=Lihat dan edit database SQLite
+Comment=View and edit SQLite and Cloudflare D1 databases
+Comment[id]=Lihat dan edit database SQLite dan Cloudflare D1
 Exec=litable %f
 Icon=litable
 Terminal=false
