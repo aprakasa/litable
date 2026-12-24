@@ -44,6 +44,7 @@ use crate::i18n::{tr, tr_count};
 use crate::{
     db::{
         CancelToken, Database, Session,
+        d1::Uncertain,
         export::{Format, Source},
         query::{self, Outcome, RESULT_LIMIT},
         sql,
@@ -598,7 +599,10 @@ fn execute(
         Ok(())
     })();
     if let Err(error) = result {
-        let message = if cancel.is_cancelled() {
+        // The change may have been made, so the tables have to be read again.
+        let uncertain = error.is::<Uncertain>();
+        execution.wrote |= uncertain;
+        let message = if cancel.is_cancelled() && !uncertain {
             tr!("query.stopped")
         } else {
             crate::db::message(&error)

@@ -1,7 +1,7 @@
 //! Cloudflare D1 databases, read through Cloudflare's HTTP API.
 //!
-//! Nothing here can change a database: every statement is checked before it is
-//! sent, whatever the API token allows.
+//! A client only sends statements that read, whatever the API token allows,
+//! unless it was made to write.
 
 use std::{
     fmt,
@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use rusqlite::types::Value;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value as Json, json};
@@ -72,17 +72,37 @@ pub struct Answer {
     pub rows: Vec<Vec<Value>>,
     /// The rows D1 had to scan, which is what Cloudflare bills.
     pub rows_read: u64,
+    /// The rows written, including those changed by triggers and foreign keys.
+    pub changes: u64,
 }
+
+/// A change was sent, but nobody knows whether it was made.
+///
+/// D1 can finish a change after the connection is lost, so sending it again
+/// could make it twice.
+#[derive(Debug)]
+pub struct Uncertain;
+
+impl fmt::Display for Uncertain {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&tr!("d1.uncertain"))
+    }
+}
+
+impl std::error::Error for Uncertain {}
 
 pub struct Client {
     remote: Remote,
+    writes: bool,
     cancel: CancelToken,
 }
 
 impl Client {
-    pub fn new(remote: Remote) -> Self {
+    /// `writes` allows statements that change the database.
+    pub fn new(remote: Remote, writes: bool) -> Self {
         Self {
             remote,
+            writes,
             cancel: CancelToken::default(),
         }
     }
@@ -101,10 +121,11 @@ impl Client {
 
     /// Runs several statements in one request.
     pub fn batch(&self, statements: &[(&str, Vec<Value>)]) -> Result<Vec<Answer>> {
+        let writes = !statements.iter().all(|(sql, _)| sql::only_reads(sql));
+        ensure!(self.writes || !writes, tr!("d1.locked"));
         let batch = statements
             .iter()
             .map(|(sql, parameters)| {
-                ensure!(sql::only_reads(sql), tr!("d1.only_reads"));
                 let parameters: Vec<_> = parameters.iter().map(parameter).collect::<Result<_>>()?;
                 Ok(json!({ "sql": sql, "params": parameters }))
             })
@@ -114,6 +135,7 @@ impl Client {
             &self.remote.token,
             &format!("accounts/{account}/d1/database/{id}/raw"),
             Some(json!({ "batch": batch })),
+            writes,
             &self.cancel,
         )?;
         ensure!(results.len() == statements.len(), tr!("d1.unexpected"));
@@ -128,6 +150,7 @@ impl Client {
                     .map(|row| row.into_iter().map(value).collect())
                     .collect(),
                 rows_read: result.meta.rows_read as u64,
+                changes: result.meta.changes as u64,
             })
             .collect())
     }
@@ -149,6 +172,7 @@ pub fn list(account: &str, token: &ApiToken) -> Result<Vec<Listed>> {
         token,
         &format!("accounts/{account}/d1/database?per_page=10000"),
         None,
+        false,
         &CancelToken::default(),
     )?;
     databases.sort_by_key(|database| database.name.to_lowercase());
@@ -188,6 +212,8 @@ struct StatementResult {
 struct Meta {
     #[serde(default)]
     rows_read: f64,
+    #[serde(default)]
+    changes: f64,
 }
 
 #[derive(Default, Deserialize)]
@@ -201,10 +227,12 @@ struct Rows {
 /// Sends a request, and gives up as soon as `cancel` is used.
 ///
 /// The request itself cannot be taken back, so it is left to finish on its own.
+/// With `writes`, errors say so when the change may have been made anyway.
 fn request<T: DeserializeOwned>(
     token: &ApiToken,
     path: &str,
     body: Option<Json>,
+    writes: bool,
     cancel: &CancelToken,
 ) -> Result<T> {
     let url = format!("{}/{path}", address::api());
@@ -213,12 +241,26 @@ fn request<T: DeserializeOwned>(
     std::thread::Builder::new()
         .name("d1-request".into())
         .spawn(move || _ = sender.send(send(&url, &token, body)))?;
+    // For errors after which the change may have been made.
+    let unsure = |error: anyhow::Error| match writes {
+        true => error.context(Uncertain),
+        false => error,
+    };
     let (status, body) = loop {
-        ensure!(!cancel.is_cancelled(), tr!("error.cancelled"));
+        if cancel.is_cancelled() {
+            return Err(unsure(anyhow!(tr!("error.cancelled"))));
+        }
         match receiver.recv_timeout(CANCEL_CHECK) {
-            Ok(response) => break response.with_context(|| tr!("d1.unreachable"))?,
+            Ok(Ok(response)) => break response,
+            Ok(Err(error)) => {
+                let sent = !never_sent(&error);
+                let error = anyhow::Error::new(error).context(tr!("d1.unreachable"));
+                return Err(if sent { unsure(error) } else { error });
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => bail!(tr!("d1.unexpected")),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(unsure(anyhow!(tr!("d1.unexpected"))));
+            }
         }
     };
     let response: Option<Response> = serde_json::from_slice(&body).ok();
@@ -228,17 +270,36 @@ fn request<T: DeserializeOwned>(
             .iter()
             .any(|error| error.code == AUTHENTICATION_ERROR)
     {
-        bail!(tr!("d1.unauthorized"));
+        bail!(match writes {
+            true => tr!("d1.unauthorized_write"),
+            false => tr!("d1.unauthorized"),
+        });
     }
     if !errors.is_empty() {
         let messages: Vec<_> = errors.iter().map(|error| error.message.as_str()).collect();
-        bail!(messages.join("; "));
+        let error = anyhow!(messages.join("; "));
+        // Other errors mean that the statement was refused.
+        return Err(if status >= 500 { unsure(error) } else { error });
     }
     let result = response
         .filter(|response| response.success)
-        .with_context(|| tr!("d1.unexpected_status", status = status))?
+        .with_context(|| tr!("d1.unexpected_status", status = status))
+        .map_err(unsure)?
         .result;
-    serde_json::from_value(result).with_context(|| tr!("d1.unexpected"))
+    serde_json::from_value(result)
+        .with_context(|| tr!("d1.unexpected"))
+        .map_err(unsure)
+}
+
+/// Whether the connection failed before anything reached Cloudflare.
+fn never_sent(error: &ureq::Error) -> bool {
+    match error {
+        ureq::Error::HostNotFound
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::Timeout(ureq::Timeout::Resolve | ureq::Timeout::Connect) => true,
+        ureq::Error::Io(error) => error.kind() == std::io::ErrorKind::ConnectionRefused,
+        _ => false,
+    }
 }
 
 fn send(url: &str, token: &ApiToken, body: Option<Json>) -> Result<(u16, Vec<u8>), ureq::Error> {
@@ -388,6 +449,12 @@ pub mod testing {
             self.connection.lock().unwrap().execute_batch(sql).unwrap();
         }
 
+        /// The first value of a query, straight from the database.
+        pub fn text(&self, sql: &str) -> String {
+            let connection = self.connection.lock().unwrap();
+            connection.query_row(sql, [], |row| row.get(0)).unwrap()
+        }
+
         pub fn remote() -> Remote {
             Remote {
                 address: Address {
@@ -442,7 +509,9 @@ pub mod testing {
                 .iter()
                 .map(|statement| run(connection, statement, log))
                 .collect();
+            let lost = body.to_string().contains("lose the answer");
             match results {
+                Ok(_) if lost => (500, failure(7500, "Internal error")),
                 Ok(results) => (200, success(&Json::Array(results))),
                 Err(error) => (400, failure(7500, &error.to_string())),
             }
@@ -499,9 +568,14 @@ pub mod testing {
                 .collect::<rusqlite::Result<_>>()?;
             rows.push(row);
         }
+        drop(cursor);
+        let changes = match prepared.readonly() {
+            true => 0,
+            false => connection.changes(),
+        };
         Ok(json!({
             "success": true,
-            "meta": { "rows_read": rows.len(), "duration": 0.1, "changes": 0 },
+            "meta": { "rows_read": rows.len(), "duration": 0.1, "changes": changes },
             "results": { "columns": columns, "rows": rows },
         }))
     }
@@ -540,7 +614,7 @@ mod tests {
     #[test]
     fn converts_values_and_reports_errors() {
         let _server = FakeCloudflare::start("CREATE TABLE a(x)");
-        let client = Client::new(FakeCloudflare::remote());
+        let client = Client::new(FakeCloudflare::remote(), false);
         let answer = client
             .query("SELECT 1 AS a, 1.5 AS a, 'x', X'00FF', NULL", &[])
             .unwrap();
@@ -561,12 +635,12 @@ mod tests {
     }
 
     #[test]
-    fn never_sends_a_statement_that_writes() {
+    fn never_sends_a_statement_that_writes_when_locked() {
         let server = FakeCloudflare::start("CREATE TABLE a(x)");
-        let client = Client::new(FakeCloudflare::remote());
+        let client = Client::new(FakeCloudflare::remote(), false);
         for sql in ["DELETE FROM a", "SELECT 1; DROP TABLE a"] {
             let error = client.query(sql, &[]).unwrap_err();
-            assert_eq!(error.to_string(), tr!("d1.only_reads"));
+            assert_eq!(error.to_string(), tr!("d1.locked"));
         }
         assert!(server.statements.lock().unwrap().is_empty());
     }
@@ -577,7 +651,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         testing::API.set(format!("http://{}", listener.local_addr().unwrap()));
         let cancel = CancelToken::default();
-        let mut client = Client::new(FakeCloudflare::remote());
+        let mut client = Client::new(FakeCloudflare::remote(), true);
         client.set_cancel(cancel.clone());
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
@@ -585,6 +659,31 @@ mod tests {
         });
         let error = client.query("SELECT 1", &[]).unwrap_err();
         assert_eq!(error.to_string(), tr!("error.cancelled"));
+        let error = client.query("DELETE FROM a", &[]).unwrap_err();
+        assert!(error.is::<Uncertain>());
+    }
+
+    #[test]
+    fn says_when_a_change_may_have_been_made() {
+        let server = FakeCloudflare::start("CREATE TABLE a(x UNIQUE)");
+        let client = Client::new(FakeCloudflare::remote(), true);
+        let run = |sql: &str| client.query(sql, &[]);
+        assert_eq!(run("INSERT INTO a VALUES (1), (2)").unwrap().changes, 2);
+
+        // Refused, so certainly not made.
+        let error = run("INSERT INTO a VALUES (1)").unwrap_err();
+        assert!(!error.is::<Uncertain>());
+        // Made, but the answer is an internal error.
+        let error = run("INSERT INTO a VALUES (3) -- lose the answer").unwrap_err();
+        assert!(error.is::<Uncertain>());
+        assert_eq!(server.text("SELECT count(*) || '' FROM a"), "3");
+        // A lost answer to a query that reads is an ordinary error.
+        let error = run("SELECT 1 -- lose the answer").unwrap_err();
+        assert!(!error.is::<Uncertain>());
+        // Nothing was sent.
+        testing::API.set("http://127.0.0.1:1".into());
+        let error = run("DELETE FROM a").unwrap_err();
+        assert!(!error.is::<Uncertain>());
     }
 
     #[test]

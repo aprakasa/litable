@@ -681,12 +681,11 @@ async fn browses_a_d1_database_with_exact_values(cx: &mut TestAppContext) {
     assert_eq!(harness.cells(cx, 2), ["3.0", "1.5"]);
     assert_eq!(harness.cells(cx, 3), ["BLOB (2 B)", "NULL"]);
 
-    // Nothing can be changed, not even by pressing the shortcuts.
+    // Locked at first, so not even the shortcuts change anything.
     harness.select_cell(cx, 0, 1);
     harness.act(cx, |window, cx| window.press("delete", cx));
-    harness.update(cx, |workspace, window, cx| {
-        workspace.toggle_read_only(window, cx);
-        assert!(workspace.database().unwrap().read_only());
+    harness.act(cx, |window, cx| {
+        assert!(!window.has_active_dialog(cx));
     });
     let received = server.statements.lock().unwrap().clone();
     assert!(!received.is_empty());
@@ -762,10 +761,57 @@ async fn runs_only_reading_queries_on_d1(cx: &mut TestAppContext) {
             "secondary-enter",
         )
         .await;
-    let expected = crate::i18n::tr!("d1.only_reads");
+    let expected = crate::i18n::tr!("d1.locked");
     assert_eq!(query(&harness, cx), (false, Some(expected.into())));
     let received = server.statements.lock().unwrap();
     assert!(!received.iter().any(|sql| sql.contains("DELETE")));
+}
+
+#[gpui_kit::test]
+async fn edits_a_d1_database_after_unlocking_it(cx: &mut TestAppContext) {
+    let harness = Harness::new(cx).await;
+    let server = FakeCloudflare::start(D1_DATA);
+    open_d1(&harness, cx).await;
+    harness.open_table(cx, "products").await;
+    harness.act(cx, |window, cx| window.click("read-only", cx));
+
+    // The key is too large for JavaScript, and still the right row changes.
+    harness.select_cell(cx, 1, 2);
+    harness.act(cx, |window, cx| window.press("enter", cx));
+    harness.act(cx, |window, cx| {
+        window.press("secondary-a", cx);
+        window.input("4", cx);
+        window.press("secondary-enter", cx);
+    });
+    assert_eq!(harness.cells(cx, 2), ["3.0", "4.0"]);
+    let prices = "SELECT group_concat(price, ' ') FROM products";
+    assert_eq!(server.text(prices), "3.0 4.0");
+
+    // The filter runs on a session that can only read.
+    harness.act(cx, |window, cx| {
+        window.click("filter", cx);
+        window.input("1); DELETE FROM products; --", cx);
+        window.press("enter", cx);
+    });
+    harness.update(cx, |workspace, _, cx| {
+        let table = workspace.active_table().unwrap();
+        assert!(table.read(cx).error().is_some());
+    });
+    assert_eq!(server.text(prices), "3.0 4.0");
+
+    // A query tab changes data too, and asks before it deletes everything.
+    harness.act(cx, |window, cx| window.click("new-query", cx));
+    harness
+        .run_query(cx, "DELETE FROM products", "secondary-enter")
+        .await;
+    assert_eq!(server.text(prices), "3.0 4.0");
+    harness.act(cx, |window, cx| window.click("ok", cx));
+    harness
+        .wait(cx, |workspace, cx| {
+            !workspace.active_query().unwrap().read(cx).is_running()
+        })
+        .await;
+    assert_eq!(server.text("SELECT count(*) || '' FROM products"), "0");
 }
 
 #[gpui_kit::test]

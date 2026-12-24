@@ -1,11 +1,12 @@
 //! Changes to a single row. Every change can be shown as SQL before it
 //! runs.
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, ensure};
 use rusqlite::{params_from_iter, types::Value};
 
 use super::{
     Session,
+    d1::Client,
     schema::{ColumnInfo, RowKey, TableInfo},
     value::{quote_identifier, value_literal},
 };
@@ -110,6 +111,11 @@ impl Edit {
 
     /// The complete SQL, for people to read.
     pub fn preview(&self) -> String {
+        self.with_values(value_literal) + ";"
+    }
+
+    /// The SQL with what `write` returns in place of each value.
+    fn with_values(&self, mut write: impl FnMut(&Value) -> String) -> String {
         let (template, values) = self.parts();
         let mut values = values.iter();
         let mut sql = String::new();
@@ -123,26 +129,46 @@ impl Edit {
                 }
                 '?' if !quoted => {
                     if let Some(value) = values.next() {
-                        sql.push_str(&value_literal(value));
+                        sql.push_str(&write(value));
                     }
                 }
                 _ => sql.push(ch),
             }
         }
-        sql.push(';');
         sql
     }
 
     /// Runs the change and makes sure it affects exactly one row.
     pub fn apply(&self, session: &mut Session) -> Result<()> {
-        let Session::File(connection) = session else {
-            bail!(tr!("d1.only_reads"));
+        let connection = match session {
+            Session::File(connection) => connection,
+            Session::D1(client) => return self.apply_to_d1(client),
         };
         let (sql, values) = self.parts();
         let transaction = connection.transaction()?;
         let changed = transaction.execute(&sql, params_from_iter(values))?;
         ensure!(changed == 1, tr!("error.row_changed"));
         transaction.commit()?;
+        Ok(())
+    }
+
+    /// The key matches one row at most, so nothing has to be undone.
+    fn apply_to_d1(&self, client: &Client) -> Result<()> {
+        // D1 takes every parameter as text, which would turn the number 2 into
+        // '2'. Text itself has to be a parameter, because SQL is limited to
+        // 100 KB.
+        let mut texts = Vec::new();
+        let sql = self.with_values(|value| match value {
+            Value::Text(_) => {
+                texts.push(value.clone());
+                "?".into()
+            }
+            _ => value_literal(value),
+        });
+        // D1 also counts the rows changed by triggers. This returns only the
+        // rows of the statement itself.
+        let answer = client.query(&format!("{sql} RETURNING 1"), &texts)?;
+        ensure!(answer.rows.len() == 1, tr!("error.row_changed"));
         Ok(())
     }
 }
@@ -227,7 +253,10 @@ impl InputKind {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::testing::TempDatabase, *};
+    use super::{
+        super::{Database, d1::testing::FakeCloudflare, testing::TempDatabase},
+        *,
+    };
 
     fn count(session: &Session, sql: &str) -> i64 {
         match session.rows(sql, &[]).unwrap()[0][0] {
@@ -305,6 +334,60 @@ mod tests {
             ),
             19
         );
+    }
+
+    #[test]
+    fn changes_d1_with_exact_types() {
+        let server = FakeCloudflare::start(
+            "CREATE TABLE \"what?\"(id INTEGER PRIMARY KEY, x, y DEFAULT 7);
+             INSERT INTO \"what?\"(x) VALUES (1), (2);
+             CREATE TABLE log(x);
+             CREATE TRIGGER changed AFTER UPDATE ON \"what?\"
+             BEGIN INSERT INTO log VALUES (1), (2); END;",
+        );
+        let locked = Database::d1(FakeCloudflare::remote());
+        let mut session = locked.with_read_only(false).connect().unwrap();
+        let info = TableInfo::load(&session, "what?").unwrap();
+        let first = || vec![Value::Integer(1)];
+        for value in [
+            Value::Integer(9_007_199_254_740_993),
+            Value::Real(3.0),
+            Value::Text("it's 5?".into()),
+            Value::Text("5".into()),
+            Value::Null,
+        ] {
+            let edit = Edit::update(&info, first(), "x", value.clone()).unwrap();
+            edit.apply(&mut session).unwrap();
+            assert_eq!(
+                server.text("SELECT quote(x) FROM \"what?\" WHERE id = 1"),
+                value_literal(&value)
+            );
+        }
+        assert_eq!(
+            server.text("SELECT quote(x) FROM \"what?\" WHERE id = 2"),
+            "2"
+        );
+
+        let insert = Edit::Insert {
+            table: "what?".into(),
+            values: vec![],
+        };
+        insert.apply(&mut session).unwrap();
+        assert_eq!(
+            server.text("SELECT quote(y) FROM \"what?\" WHERE id = 3"),
+            "7"
+        );
+
+        let delete = Edit::delete(&info, first()).unwrap();
+        // Locked databases refuse, whoever asks.
+        for mut session in [locked.connect().unwrap(), locked.reader().unwrap()] {
+            let error = delete.apply(&mut session).unwrap_err();
+            assert_eq!(error.to_string(), tr!("d1.locked"));
+        }
+        delete.apply(&mut session).unwrap();
+        // That row no longer exists.
+        assert!(delete.apply(&mut session).is_err());
+        assert_eq!(server.text("SELECT group_concat(id) FROM \"what?\""), "2,3");
     }
 
     #[test]

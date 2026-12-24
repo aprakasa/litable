@@ -89,7 +89,7 @@ impl Database {
         Self::open(path, false)
     }
 
-    /// A D1 database. It can only be read.
+    /// A D1 database. It starts read-only, because it is often in use elsewhere.
     pub fn d1(remote: d1::Remote) -> Self {
         Self {
             place: Place::D1(remote),
@@ -135,11 +135,10 @@ impl Database {
         self.read_only
     }
 
-    /// D1 databases stay read-only.
     pub fn with_read_only(&self, read_only: bool) -> Self {
         Self {
             place: self.place.clone(),
-            read_only: read_only || self.remote().is_some(),
+            read_only,
         }
     }
 
@@ -147,7 +146,10 @@ impl Database {
     pub fn connect(&self) -> Result<Session> {
         let path = match &self.place {
             Place::File(path) => path,
-            Place::D1(remote) => return Ok(Session::D1(d1::Client::new(remote.clone()))),
+            Place::D1(remote) => {
+                let client = d1::Client::new(remote.clone(), !self.read_only);
+                return Ok(Session::D1(client));
+            }
         };
         let access = if self.read_only {
             OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -164,7 +166,7 @@ impl Database {
 
     /// A session that is guaranteed not to change the database.
     pub fn reader(&self) -> Result<Session> {
-        let session = self.connect()?;
+        let session = self.with_read_only(true).connect()?;
         if let Session::File(connection) = &session {
             connection.pragma_update(None, "query_only", true)?;
         }

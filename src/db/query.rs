@@ -8,6 +8,7 @@ use rusqlite::{Connection, params_from_iter, types::Value};
 use super::{
     Session,
     schema::{RowKey, TableInfo},
+    sql::only_reads,
     value::{Cell, parse_literal, quote_identifier},
 };
 use crate::i18n::tr;
@@ -229,6 +230,7 @@ pub fn run(session: &Session, sql: &str) -> Result<Outcome> {
         Session::File(connection) => run_on_file(connection, sql),
         Session::D1(client) => {
             let started = Instant::now();
+            let read_only = only_reads(sql);
             let answer = client.query(sql, &[])?;
             let rows = answer.rows.iter().take(RESULT_LIMIT);
             Ok(Outcome {
@@ -238,8 +240,8 @@ pub fn run(session: &Session, sql: &str) -> Result<Outcome> {
                     .collect(),
                 truncated: answer.rows.len() > RESULT_LIMIT,
                 columns: answer.columns,
-                changes: 0,
-                read_only: true,
+                changes: if read_only { 0 } else { answer.changes },
+                read_only,
                 rows_read: Some(answer.rows_read),
                 elapsed: started.elapsed(),
             })

@@ -450,9 +450,6 @@ impl Workspace {
         let Some(database) = &self.database else {
             return;
         };
-        if database.remote().is_some() {
-            return;
-        }
         if self.has_busy_query(cx) {
             let error = anyhow::anyhow!(tr!("error.busy_mode"));
             notify_error(&error, window, cx);
@@ -864,10 +861,7 @@ impl Workspace {
                                     tr!("workspace.writable")
                                 })
                                 .selected(locked)
-                                .disabled(remote)
-                                .tooltip(if remote {
-                                    tr!("d1.read_only")
-                                } else if locked {
+                                .tooltip(if locked {
                                     tr!("workspace.allow_changes")
                                 } else {
                                     tr!("workspace.block_changes")

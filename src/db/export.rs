@@ -17,6 +17,7 @@ use serde_json::{Map, Number, Value as Json};
 use super::{
     Session,
     query::unquote,
+    sql::only_reads,
     value::{format_real, hex, quote_identifier, sql_literal},
 };
 use crate::i18n::tr;
@@ -111,6 +112,8 @@ fn write(
             output.finish()
         }
         Session::D1(client) => {
+            // Exporting runs the query again, which must not change anything.
+            ensure!(only_reads(&source.sql), tr!("error.export_read_only"));
             let answer = client.query(&source.sql, &source.parameters)?;
             let columns = source.quoted.as_ref().unwrap_or(&answer.columns);
             let mut output = Output::start(format, &source.table, columns, writer)?;
