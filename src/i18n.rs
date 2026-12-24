@@ -108,3 +108,108 @@ macro_rules! tr_count {
 }
 
 pub(crate) use {tr, tr_count};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        path::Path,
+    };
+
+    /// The files are flat `key: "text"` lines, so no YAML parser is needed.
+    fn texts(language: Language) -> BTreeMap<String, String> {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("locales")
+            .join(format!("{}.yml", language.code()));
+        std::fs::read_to_string(file)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with(['#', '_']))
+            .map(|line| {
+                let (key, text) = line.split_once(": ").unwrap();
+                (key.to_string(), text.trim_matches('"').to_string())
+            })
+            .collect()
+    }
+
+    fn placeholders(text: &str) -> BTreeSet<&str> {
+        text.split("%{")
+            .skip(1)
+            .map(|rest| rest.split_once('}').unwrap().0)
+            .collect()
+    }
+
+    /// Every key passed to `tr!` or `tr_count!` anywhere in the source.
+    fn used_keys(directory: &Path, keys: &mut BTreeSet<String>) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                used_keys(&path, keys);
+                continue;
+            }
+            if path.file_name().is_some_and(|name| name == "i18n.rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(path).unwrap();
+            for (call, plural) in [("tr!(", false), ("tr_count!(", true)] {
+                for rest in source.split(call).skip(1) {
+                    let key = rest.trim_start().strip_prefix('"').unwrap();
+                    let key = key.split_once('"').unwrap().0;
+                    if plural {
+                        keys.insert(format!("{key}.one"));
+                        keys.insert(format!("{key}.other"));
+                    } else {
+                        keys.insert(key.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_language_has_the_same_texts() {
+        let english = texts(Language::English);
+        for language in Language::ALL {
+            let translated = texts(language);
+            assert!(
+                english.keys().eq(translated.keys()),
+                "{} has different keys",
+                language.code()
+            );
+            for (key, text) in &translated {
+                assert!(!text.is_empty(), "{key} is empty in {}", language.code());
+                assert_eq!(placeholders(&english[key]), placeholders(text), "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_text_is_used_and_exists() {
+        let mut used = BTreeSet::new();
+        used_keys(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut used,
+        );
+        let known: BTreeSet<_> = texts(Language::English).into_keys().collect();
+        assert_eq!(used, known);
+    }
+
+    #[test]
+    fn switches_language_and_picks_the_plural() {
+        assert_eq!(tr_count!("count.rows", 1), "1 row");
+        assert_eq!(tr_count!("count.rows", 1234), "1,234 rows");
+        set_current(Language::Indonesian);
+        assert_eq!(tr!("common.cancel"), "Batal");
+        assert_eq!(tr_count!("count.rows", 1234), "1.234 baris");
+        set_current(Language::English);
+    }
+
+    #[test]
+    fn language_codes_match_the_saved_form() {
+        for language in Language::ALL {
+            let json = serde_json::to_string(&language).unwrap();
+            assert_eq!(json, format!("\"{}\"", language.code()));
+        }
+    }
+}
