@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Litable
+Comment=View and edit SQLite databases
+Comment[id]=Lihat dan edit database SQLite
+Exec=litable %f
+Icon=litable
+Terminal=false
+Categories=Development;Database;
+MimeType=application/vnd.sqlite3;application/x-sqlite3;
+StartupWMClass=litable
