@@ -20,8 +20,8 @@ inside. SQLite itself is built in, and nothing else needs to be installed.
 - **Stay safe**: statements such as a `DELETE` without `WHERE` ask first, an open
   transaction is never lost silently, and read-only mode blocks every change.
 - **Export** tables and full query results to CSV, JSON or SQL.
-- **Look into Cloudflare D1** databases with the same table browser, queries and
-  exports. They are always read-only.
+- **Work with Cloudflare D1** databases in the same way: browse, edit, query and
+  export. They open read-only.
 - **Follow changes** made by other programs with an automatic refresh, off by
   default.
 - **Inspect** columns, indexes, foreign keys and the SQL behind every object.
@@ -79,7 +79,7 @@ database.
 ### Cloudflare D1
 
 1. In the Cloudflare dashboard, create an API token with the permission
-   **Account → D1 → Read**.
+   **Account → D1 → Read**, or **Edit** to change data as well.
 2. In Litable, choose **Connect to Cloudflare D1…** from the menu, then enter your
    account ID and the token.
 3. Choose a database.
@@ -89,7 +89,13 @@ Windows, Keychain on macOS, or a Secret Service such as GNOME Keyring or KWallet
 on Linux. The settings file only holds the account ID and the names of recent
 databases.
 
-Litable only sends D1 statements that read, even if the token allows more.
+A D1 database opens read-only, even if the token allows more: Litable then only
+sends statements that read. Click **Read only** to allow changes. Every edit shows
+its SQL first and changes exactly one row, and nothing is ever sent twice. If the
+connection breaks during a change, Litable tells you to check the data, because
+D1 may have made the change anyway. D1 has no transactions across queries, so
+`BEGIN` does not work there.
+
 Cloudflare bills by the number of rows a query reads, so that number is shown
 below every result, and large tables are only counted when you ask for it.
 Searching every column reads the whole table. D1 does not announce changes, so
