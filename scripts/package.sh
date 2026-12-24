@@ -13,9 +13,14 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p dist
 
+# Some systems only have one of these names.
+python=$(command -v python || command -v python3)
+"$python" scripts/licenses.py "$target" "$work/licenses"
+
 windows() {
     mkdir "$work/$package"
     cp "$build/litable.exe" README.md LICENSE "$work/$package/"
+    cp -R "$work/licenses" "$work/$package/"
     (cd "$work" && 7z a -bso0 "$package.zip" "$package")
     mv "$work/$package.zip" dist/
 }
@@ -25,6 +30,7 @@ macos() {
     mkdir -p "$contents/MacOS" "$contents/Resources"
     cp "$build/litable" "$contents/MacOS/"
     cp assets/litable.icns LICENSE "$contents/Resources/"
+    cp -R "$work/licenses" "$contents/Resources/"
     sed "s/@VERSION@/$version/" packaging/Info.plist > "$contents/Info.plist"
     # Not notarized: only a signature that lets the app start on Apple silicon.
     codesign --force --sign - "$work/Litable.app"
@@ -37,6 +43,7 @@ linux() {
     install -D -m 644 packaging/litable.desktop "$root/usr/share/applications/litable.desktop"
     install -D -m 644 assets/litable.png "$root/usr/share/icons/hicolor/512x512/apps/litable.png"
     install -D -m 644 LICENSE "$root/usr/share/doc/litable/copyright"
+    install -D -m 644 -t "$root/usr/share/doc/litable/licenses" "$work/licenses/"*
     tar -C "$work" -czf "dist/$package.tar.gz" "$package"
 
     # dpkg-shlibdeps finds the libraries the binary links to.
