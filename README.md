@@ -20,6 +20,8 @@ inside. SQLite itself is built in, and nothing else needs to be installed.
 - **Stay safe**: statements such as a `DELETE` without `WHERE` ask first, an open
   transaction is never lost silently, and read-only mode blocks every change.
 - **Export** tables and full query results to CSV, JSON or SQL.
+- **Look into Cloudflare D1** databases with the same table browser, queries and
+  exports. They are always read-only.
 - **Inspect** columns, indexes, foreign keys and the SQL behind every object.
 - Light and dark themes, in **English**, **Indonesian**, **Spanish**,
   **French**, **Brazilian Portuguese**, **Simplified Chinese** and **Japanese**.
@@ -67,8 +69,31 @@ On macOS, use `Cmd` instead of `Ctrl`.
 
 Settings and query history are stored in `litable/settings.json` inside the
 configuration directory of your system: `%APPDATA%` on Windows,
-`~/Library/Application Support` on macOS and `~/.config` on Linux. Litable makes
-no network connections.
+`~/Library/Application Support` on macOS and `~/.config` on Linux.
+
+Litable makes no network connections, except to Cloudflare when you open a D1
+database.
+
+### Cloudflare D1
+
+1. In the Cloudflare dashboard, create an API token with the permission
+   **Account → D1 → Read**.
+2. In Litable, choose **Connect to Cloudflare D1…** from the menu, then enter your
+   account ID and the token.
+3. Choose a database.
+
+The token is kept in the password store of your system: Credential Manager on
+Windows, Keychain on macOS, or a Secret Service such as GNOME Keyring or KWallet
+on Linux. The settings file only holds the account ID and the names of recent
+databases.
+
+Litable only sends D1 statements that read, even if the token allows more.
+Cloudflare bills by the number of rows a query reads, so that number is shown
+below every result, and large tables are only counted when you ask for it.
+Searching every column reads the whole table.
+
+In query results, D1 rounds integers above 2<sup>53</sup> and shows `3.0` as `3`.
+Tables and their exports show the exact values.
 
 ## Build from source
 
@@ -94,13 +119,15 @@ cargo deny check   # licenses and known vulnerabilities, needs cargo-deny
 
 | Path | Contents |
 | --- | --- |
-| `src/db` | Everything that talks to SQLite. No interface code, so it is tested directly. |
+| `src/db` | Everything that talks to SQLite and D1. No interface code, so it is tested directly. |
 | `src/ui` | The window, tabs and dialogs. `src/ui/tests.rs` operates the real window with clicks and keystrokes. |
+| `src/secrets.rs` | API tokens in the password store of the system. |
 | `src/i18n.rs`, `locales` | Languages and their texts. |
 | `scripts`, `packaging` | Packages for each system. |
 
 Every database operation opens its own connection on a background thread, so a
-slow query never freezes the window or another tab.
+slow query never freezes the window or another tab. The tests replace Cloudflare
+with a small local server and never use the network or your passwords.
 
 **Add a language**: copy `locales/en.yml`, translate it, and add the language to
 `Language` in `src/i18n.rs`. The tests check that no text or placeholder is
