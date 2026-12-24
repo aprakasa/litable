@@ -114,3 +114,7 @@ Release workflow by hand to build the packages without publishing them.
 ## Credits
 
 The interface is inspired by [dbdelve](https://github.com/ShayanAbbas1/dbdelve).
+
+## License
+
+[MIT](LICENSE) © 2026 Arya Prakasa

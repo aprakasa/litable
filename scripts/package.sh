@@ -15,7 +15,7 @@ mkdir -p dist
 
 windows() {
     mkdir "$work/$package"
-    cp "$build/litable.exe" README.md "$work/$package/"
+    cp "$build/litable.exe" README.md LICENSE "$work/$package/"
     (cd "$work" && 7z a -bso0 "$package.zip" "$package")
     mv "$work/$package.zip" dist/
 }
@@ -24,7 +24,7 @@ macos() {
     local contents="$work/Litable.app/Contents"
     mkdir -p "$contents/MacOS" "$contents/Resources"
     cp "$build/litable" "$contents/MacOS/"
-    cp assets/litable.icns "$contents/Resources/"
+    cp assets/litable.icns LICENSE "$contents/Resources/"
     sed "s/@VERSION@/$version/" packaging/Info.plist > "$contents/Info.plist"
     # Not notarized: only a signature that lets the app start on Apple silicon.
     codesign --force --sign - "$work/Litable.app"
@@ -36,6 +36,7 @@ linux() {
     install -D -m 755 "$build/litable" "$root/usr/bin/litable"
     install -D -m 644 packaging/litable.desktop "$root/usr/share/applications/litable.desktop"
     install -D -m 644 assets/litable.png "$root/usr/share/icons/hicolor/512x512/apps/litable.png"
+    install -D -m 644 LICENSE "$root/usr/share/doc/litable/copyright"
     tar -C "$work" -czf "dist/$package.tar.gz" "$package"
 
     # dpkg-shlibdeps finds the libraries the binary links to.
