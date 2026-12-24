@@ -2,6 +2,7 @@ pub mod edit_dialog;
 pub mod grid;
 pub mod insert_dialog;
 pub mod row_panel;
+pub mod table_tab;
 
 use std::path::PathBuf;
 
