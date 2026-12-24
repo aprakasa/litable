@@ -6,6 +6,7 @@ pub mod query_tab;
 pub mod row_panel;
 pub mod sidebar;
 pub mod table_tab;
+pub mod workspace;
 
 use std::path::PathBuf;
 
