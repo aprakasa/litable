@@ -545,6 +545,11 @@ async fn changes_the_language_of_open_tabs(cx: &mut TestAppContext) {
 
     for (language, expected) in [
         (Language::Indonesian, "Kolom"),
+        (Language::Spanish, "Columna"),
+        (Language::French, "Colonne"),
+        (Language::BrazilianPortuguese, "Coluna"),
+        (Language::SimplifiedChinese, "列"),
+        (Language::Japanese, "列"),
         (Language::English, "Column"),
     ] {
         harness.update(cx, |workspace, window, cx| {

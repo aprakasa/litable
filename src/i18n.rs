@@ -9,16 +9,40 @@ pub enum Language {
     English,
     #[serde(rename = "id")]
     Indonesian,
+    #[serde(rename = "es")]
+    Spanish,
+    #[serde(rename = "fr")]
+    French,
+    #[serde(rename = "pt-BR")]
+    BrazilianPortuguese,
+    #[serde(rename = "zh-CN")]
+    SimplifiedChinese,
+    #[serde(rename = "ja")]
+    Japanese,
 }
 
 impl Language {
-    pub const ALL: [Language; 2] = [Language::English, Language::Indonesian];
+    /// In the order of the language menu.
+    pub const ALL: [Language; 7] = [
+        Language::English,
+        Language::Indonesian,
+        Language::Spanish,
+        Language::French,
+        Language::BrazilianPortuguese,
+        Language::SimplifiedChinese,
+        Language::Japanese,
+    ];
 
     /// The name of the file in `locales`.
     pub fn code(self) -> &'static str {
         match self {
             Language::English => "en",
             Language::Indonesian => "id",
+            Language::Spanish => "es",
+            Language::French => "fr",
+            Language::BrazilianPortuguese => "pt-BR",
+            Language::SimplifiedChinese => "zh-CN",
+            Language::Japanese => "ja",
         }
     }
 
@@ -27,20 +51,38 @@ impl Language {
         match self {
             Language::English => "English",
             Language::Indonesian => "Bahasa Indonesia",
+            Language::Spanish => "Español",
+            Language::French => "Français",
+            Language::BrazilianPortuguese => "Português (Brasil)",
+            Language::SimplifiedChinese => "简体中文",
+            Language::Japanese => "日本語",
         }
     }
 
     pub fn thousands_separator(self) -> char {
         match self {
-            Language::English => ',',
-            Language::Indonesian => '.',
+            Language::English | Language::SimplifiedChinese | Language::Japanese => ',',
+            Language::Indonesian | Language::Spanish | Language::BrazilianPortuguese => '.',
+            // A narrow space that never breaks across lines.
+            Language::French => '\u{202f}',
         }
     }
 
     pub fn decimal_separator(self) -> char {
         match self {
-            Language::English => '.',
-            Language::Indonesian => ',',
+            Language::English | Language::SimplifiedChinese | Language::Japanese => '.',
+            Language::Indonesian
+            | Language::Spanish
+            | Language::French
+            | Language::BrazilianPortuguese => ',',
+        }
+    }
+
+    /// Whether a count takes the `one` form of a text.
+    pub fn is_singular(self, count: u64) -> bool {
+        match self {
+            Language::French | Language::BrazilianPortuguese => count <= 1,
+            _ => count == 1,
         }
     }
 }
@@ -58,6 +100,9 @@ mod state {
 
     pub fn set_current(language: Language) {
         *CURRENT.write().unwrap() = language;
+        // Menus and other parts that come with the component library. It falls
+        // back to English for languages it does not have.
+        gpui_kit::component::set_locale(language.code());
     }
 }
 
@@ -99,7 +144,7 @@ macro_rules! tr_count {
     ($key:literal, $count:expr $(, $name:ident = $value:expr)* $(,)?) => {{
         let count: u64 = $count;
         let formatted = $crate::db::value::format_count(count);
-        if count == 1 {
+        if $crate::i18n::current().is_singular(count) {
             $crate::i18n::tr!(concat!($key, ".one"), count = formatted $(, $name = $value)*)
         } else {
             $crate::i18n::tr!(concat!($key, ".other"), count = formatted $(, $name = $value)*)
@@ -184,6 +229,17 @@ mod tests {
         }
     }
 
+    /// Each file is really loaded under the code of its language.
+    #[test]
+    fn every_language_can_be_selected() {
+        for language in Language::ALL {
+            set_current(language);
+            let expected = &texts(language)["workspace.welcome"];
+            assert_eq!(&tr!("workspace.welcome"), expected);
+        }
+        set_current(Language::English);
+    }
+
     #[test]
     fn every_text_is_used_and_exists() {
         let mut used = BTreeSet::new();
@@ -202,6 +258,11 @@ mod tests {
         set_current(Language::Indonesian);
         assert_eq!(tr!("common.cancel"), "Batal");
         assert_eq!(tr_count!("count.rows", 1234), "1.234 baris");
+        set_current(Language::French);
+        assert_eq!(tr_count!("count.rows", 0), "0 ligne");
+        assert_eq!(tr_count!("count.rows", 1234), "1\u{202f}234 lignes");
+        set_current(Language::Spanish);
+        assert_eq!(tr_count!("count.rows", 0), "0 filas");
         set_current(Language::English);
     }
 

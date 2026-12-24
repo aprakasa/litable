@@ -21,7 +21,8 @@ inside. SQLite itself is built in, and nothing else needs to be installed.
   transaction is never lost silently, and read-only mode blocks every change.
 - **Export** tables and full query results to CSV, JSON or SQL.
 - **Inspect** columns, indexes, foreign keys and the SQL behind every object.
-- Light and dark themes, in **English** and **Indonesian**.
+- Light and dark themes, in **English**, **Indonesian**, **Spanish**,
+  **French**, **Brazilian Portuguese**, **Simplified Chinese** and **Japanese**.
 
 ## Install
 
