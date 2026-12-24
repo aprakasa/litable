@@ -40,6 +40,13 @@ error.run_before_export: "エクスポートする前に、このクエリをも
 error.busy_open: "クエリが実行中か、トランザクションが開いています。終了してから別のデータベースを開いてください"
 error.busy_mode: "クエリが実行中か、トランザクションが開いています。終了してからモードを変更してください"
 
+# Automatic refresh
+refresh.automatically: "自動更新"
+refresh.off: "オフ"
+refresh.every: "%{count} 秒ごと"
+refresh.billed: "更新のたびに、読み取った行が Cloudflare の課金対象になります"
+refresh.stopped: "自動更新を停止しました"
+
 # Cloudflare D1
 d1.connect: "Cloudflare D1 に接続…"
 d1.title: "Cloudflare D1 に接続"

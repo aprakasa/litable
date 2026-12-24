@@ -86,6 +86,8 @@ pub struct TableTab {
     /// The rows D1 had to scan for this page.
     rows_read: Option<u64>,
     loading: bool,
+    /// A refresh the user did not ask for just now, so it stays out of the way.
+    refreshing: bool,
     error: Option<SharedString>,
     show_row: bool,
 
@@ -160,6 +162,7 @@ impl TableTab {
             counting: false,
             rows_read: None,
             loading: false,
+            refreshing: false,
             error: None,
             show_row: false,
             table,
@@ -251,33 +254,44 @@ impl TableTab {
             .map(|column| column.name.clone());
         self.browse.sort = name.zip(direction);
         self.page = 0;
-        self.load(false, window, cx);
+        self.load(false, false, window, cx);
     }
 
     fn go_to(&mut self, page: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.page = page;
-        self.load(false, window, cx);
+        self.load(false, false, window, cx);
     }
 
     /// Reloads this page and counts the rows again.
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.load(true, window, cx);
+        self.load(true, false, window, cx);
     }
 
-    fn load(&mut self, recount: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Reloads this page, but only touches the table if something changed.
+    pub fn refresh_quietly(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Starting again would cancel work that is slower than the interval.
+        if !self.loading && !self.refreshing && !self.counting {
+            self.load(true, true, window, cx);
+        }
+    }
+
+    fn load(&mut self, recount: bool, quiet: bool, window: &mut Window, cx: &mut Context<Self>) {
         // An unfinished count is cancelled too, so it has to run again.
         let recount = recount || self.total.is_none();
         self.cancel.cancel();
         self.cancel = CancelToken::default();
         self.counting = false;
-        self.loading = true;
-        if recount {
-            self.total = None;
+        self.loading = !quiet;
+        self.refreshing = quiet;
+        if !quiet {
+            if recount {
+                self.total = None;
+            }
+            self.table.update(cx, |table, _| {
+                table.delegate_mut().set_loading(self.info.is_none());
+            });
+            cx.notify();
         }
-        self.table.update(cx, |table, _| {
-            table.delegate_mut().set_loading(self.info.is_none());
-        });
-        cx.notify();
 
         let database = self.database.clone();
         let name = self.name.clone();
@@ -295,7 +309,7 @@ impl TableTab {
                 })
                 .await;
             _ = this.update_in(cx, |this, window, cx| {
-                this.loaded(result, recount, window, cx);
+                this.loaded(result, recount, quiet, window, cx);
             });
         });
     }
@@ -304,10 +318,12 @@ impl TableTab {
         &mut self,
         result: Result<(TableInfo, Page)>,
         recount: bool,
+        quiet: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.loading = false;
+        self.refreshing = false;
         cx.notify();
         let (info, page) = match result {
             Ok(loaded) => loaded,
@@ -320,6 +336,19 @@ impl TableTab {
                 return;
             }
         };
+        self.rows_read = page.rows_read;
+        let shown = page.rows.len();
+        let unchanged = self.error.is_none()
+            && self.info.as_ref() == Some(&info)
+            && self.keys == page.keys
+            && self.table.read(cx).delegate().rows() == page.rows;
+        if quiet && unchanged {
+            // Other pages can still have changed.
+            if shown == PAGE_SIZE && self.database.remote().is_none() {
+                self.count(window, cx);
+            }
+            return;
+        }
         self.error = None;
         // After an edit, the user stays on the same row.
         let same_row = grid::selected_row(self.table.read(cx)).is_some_and(|row| {
@@ -327,8 +356,6 @@ impl TableTab {
             key.is_some() && key == self.keys.get(row)
         });
         self.keys = page.keys;
-        self.rows_read = page.rows_read;
-        let shown = page.rows.len();
         if self.info.as_ref() != Some(&info) {
             self.show_structure(&info, window, cx);
             self.info = Some(info);
@@ -357,7 +384,9 @@ impl TableTab {
             table.refresh(cx);
             if !same_row {
                 table.clear_selection(cx);
-                table.scroll_to_row(0, cx);
+                if !quiet {
+                    table.scroll_to_row(0, cx);
+                }
             }
         });
         if !recount {
@@ -368,9 +397,11 @@ impl TableTab {
             self.total = Some((self.page * PAGE_SIZE + shown) as u64);
         } else if self.database.remote().is_none() {
             self.count(window, cx);
+        } else {
+            // Counting makes D1 read, and bill, the whole table, so there it
+            // waits until the user asks.
+            self.total = None;
         }
-        // Counting makes D1 read, and bill, the whole table, so there it waits
-        // until the user asks.
     }
 
     fn count(&mut self, window: &mut Window, cx: &mut Context<Self>) {

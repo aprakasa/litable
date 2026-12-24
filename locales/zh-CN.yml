@@ -40,6 +40,13 @@ error.run_before_export: "导出前请重新运行此查询"
 error.busy_open: "仍有查询正在运行或事务未结束。请先完成，再打开其他数据库"
 error.busy_mode: "仍有查询正在运行或事务未结束。请先完成，再切换模式"
 
+# Automatic refresh
+refresh.automatically: "自动刷新"
+refresh.off: "关闭"
+refresh.every: "每 %{count} 秒"
+refresh.billed: "Cloudflare 每次都会对读取的行计费"
+refresh.stopped: "自动刷新已停止"
+
 # Cloudflare D1
 d1.connect: "连接 Cloudflare D1…"
 d1.title: "连接 Cloudflare D1"

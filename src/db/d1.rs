@@ -356,6 +356,7 @@ pub mod testing {
     }
 
     pub struct FakeCloudflare {
+        connection: Arc<Mutex<Connection>>,
         /// Every statement received, in order.
         pub statements: Arc<Mutex<Vec<String>>>,
     }
@@ -365,16 +366,26 @@ pub mod testing {
         pub fn start(sql: &str) -> Self {
             let connection = Connection::open_in_memory().unwrap();
             connection.execute_batch(sql).unwrap();
+            let connection = Arc::new(Mutex::new(connection));
+            let database = connection.clone();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             API.set(format!("http://{}", listener.local_addr().unwrap()));
             let statements = Arc::new(Mutex::new(Vec::new()));
             let log = statements.clone();
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
-                    _ = handle(&stream.unwrap(), &connection, &log);
+                    _ = handle(&stream.unwrap(), &database.lock().unwrap(), &log);
                 }
             });
-            Self { statements }
+            Self {
+                connection,
+                statements,
+            }
+        }
+
+        /// Changes the database, as somebody else would.
+        pub fn execute(&self, sql: &str) {
+            self.connection.lock().unwrap().execute_batch(sql).unwrap();
         }
 
         pub fn remote() -> Remote {

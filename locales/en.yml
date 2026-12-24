@@ -40,6 +40,13 @@ error.run_before_export: "Run this query again before exporting"
 error.busy_open: "A query is still running or a transaction is open. Finish it before opening another database"
 error.busy_mode: "A query is still running or a transaction is open. Finish it before changing the mode"
 
+# Automatic refresh
+refresh.automatically: "Refresh automatically"
+refresh.off: "Off"
+refresh.every: "Every %{count} seconds"
+refresh.billed: "Cloudflare bills the rows read each time"
+refresh.stopped: "Automatic refresh stopped"
+
 # Cloudflare D1
 d1.connect: "Connect to Cloudflare D1…"
 d1.title: "Connect to Cloudflare D1"

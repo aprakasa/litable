@@ -787,3 +787,68 @@ async fn a_rejected_token_is_explained_and_not_saved(cx: &mut TestAppContext) {
     });
     assert!(crate::secrets::load(ACCOUNT).unwrap().is_none());
 }
+
+#[gpui_kit::test]
+async fn shows_changes_made_elsewhere_only_with_automatic_refresh(cx: &mut TestAppContext) {
+    let harness = Harness::new(cx).await;
+    let server = FakeCloudflare::start(D1_DATA);
+    open_d1(&harness, cx).await;
+    harness.open_table(cx, "products").await;
+    harness.select_cell(cx, 0, 1);
+
+    // Off at first, because every refresh is billed.
+    let received = || server.statements.lock().unwrap().len();
+    let before = received();
+    server.execute("INSERT INTO products(name) VALUES ('Milk'); CREATE TABLE added(x)");
+    cx.executor().advance_clock(Duration::from_secs(120));
+    cx.run_until_parked();
+    assert_eq!(received(), before);
+    assert_eq!(harness.cells(cx, 0).len(), 2);
+
+    harness.update(cx, |workspace, window, cx| {
+        workspace.set_auto_refresh(Some(5), window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(harness.cells(cx, 0).len(), 3);
+    // The new table comes first in the list, and the highlight stays in place.
+    harness.update(cx, |workspace, _, cx| {
+        assert_eq!(workspace.selected_object(cx).as_deref(), Some("products"));
+    });
+
+    harness.select_cell(cx, 0, 1);
+    server.execute("UPDATE products SET name = 'Oat milk' WHERE name = 'Milk'");
+    cx.executor().advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+    assert_eq!(harness.cells(cx, 1)[2], "Oat milk");
+    harness.update(cx, |workspace, _, cx| {
+        let table = workspace.active_table().unwrap().read(cx).table().clone();
+        assert_eq!(super::grid::selected_row(table.read(cx)), Some(0));
+    });
+
+    // A failure stops it instead of repeating the same message.
+    super::super::db::d1::testing::API.set("http://127.0.0.1:1".into());
+    cx.executor().advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+    harness.update(cx, |workspace, _, _| {
+        assert_eq!(workspace.auto_refresh(), None);
+    });
+    assert_eq!(harness.cells(cx, 0).len(), 3);
+}
+
+#[gpui_kit::test]
+async fn automatic_refresh_also_watches_files(cx: &mut TestAppContext) {
+    let harness = Harness::new(cx).await;
+    harness.open_table(cx, "products").await;
+    harness.update(cx, |workspace, window, cx| {
+        workspace.set_auto_refresh(Some(5), window, cx);
+    });
+    cx.run_until_parked();
+    harness
+        .temp
+        .connection()
+        .execute_batch("DELETE FROM products WHERE name = 'Tea'")
+        .unwrap();
+    cx.executor().advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+    assert_eq!(harness.cells(cx, 1), ["Coffee", "Milk"]);
+}

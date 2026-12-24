@@ -40,6 +40,13 @@ error.run_before_export: "Execute esta consulta novamente antes de exportar"
 error.busy_open: "Há uma consulta em execução ou uma transação aberta. Conclua antes de abrir outro banco de dados"
 error.busy_mode: "Há uma consulta em execução ou uma transação aberta. Conclua antes de mudar o modo"
 
+# Automatic refresh
+refresh.automatically: "Atualizar automaticamente"
+refresh.off: "Desativado"
+refresh.every: "A cada %{count} segundos"
+refresh.billed: "A Cloudflare cobra pelas linhas lidas a cada vez"
+refresh.stopped: "A atualização automática parou"
+
 # Cloudflare D1
 d1.connect: "Conectar ao Cloudflare D1…"
 d1.title: "Conectar ao Cloudflare D1"

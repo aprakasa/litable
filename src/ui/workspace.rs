@@ -1,6 +1,9 @@
 //! The main window: sidebar, tabs and the life cycle of the open database.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Context as _, Result};
 use gpui_kit::{
@@ -75,6 +78,9 @@ struct WorkspaceTab {
     _subscription: Option<Subscription>,
 }
 
+/// How often the open table can be refreshed, in seconds.
+const REFRESH_INTERVALS: [u64; 4] = [5, 10, 30, 60];
+
 pub struct Workspace {
     database: Option<Database>,
     file_size: Option<u64>,
@@ -86,6 +92,10 @@ pub struct Workspace {
     next_query: usize,
     opening: bool,
     schema_task: Task<()>,
+    /// Seconds between automatic refreshes. Off for every newly opened database,
+    /// because Cloudflare bills them.
+    auto_refresh: Option<u64>,
+    auto_refresh_task: Task<()>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -124,6 +134,8 @@ impl Workspace {
             next_query: 1,
             opening: false,
             schema_task: Task::ready(()),
+            auto_refresh: None,
+            auto_refresh_task: Task::ready(()),
             focus_handle,
             _subscriptions: vec![subscription],
         }
@@ -253,6 +265,7 @@ impl Workspace {
         self.tabs.clear();
         self.active = 0;
         self.next_query = 1;
+        self.set_auto_refresh(None, window, cx);
         Settings::update(cx, |settings| {
             if let Some(path) = database.path() {
                 settings.remember_database(path);
@@ -263,11 +276,14 @@ impl Workspace {
         });
         window.set_window_title(&format!("{} — Litable", database.name()));
         self.database = Some(database);
-        self.set_schema(schema, cx);
+        self.sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_selected_index(None, window, cx);
+        });
+        self.set_schema(schema, window, cx);
         self.focus_active(window, cx);
     }
 
-    fn set_schema(&mut self, schema: Schema, cx: &mut Context<Self>) {
+    fn set_schema(&mut self, schema: Schema, window: &mut Window, cx: &mut Context<Self>) {
         self.file_size = self
             .database
             .as_ref()
@@ -275,7 +291,14 @@ impl Workspace {
             .map(|metadata| metadata.len());
         *self.schema.borrow_mut() = schema.clone();
         self.sidebar.update(cx, |sidebar, cx| {
+            // The object may have moved to another place in the list.
+            let selected = sidebar
+                .selected_index()
+                .and_then(|ix| sidebar.delegate().object(ix))
+                .map(|object| object.name.clone());
             sidebar.delegate_mut().set_schema(schema);
+            let selected = selected.and_then(|name| sidebar.delegate().find(&name));
+            sidebar.set_selected_index(selected, window, cx);
             cx.notify();
         });
         cx.notify();
@@ -292,7 +315,7 @@ impl Workspace {
             _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(schema) => {
                     if *this.schema.borrow() != schema {
-                        this.set_schema(schema, cx);
+                        this.set_schema(schema, window, cx);
                     }
                 }
                 Err(error) => notify_error(&error, window, cx),
@@ -303,6 +326,66 @@ impl Workspace {
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reload_schema(window, cx);
         self.refresh_tables(None, window, cx);
+    }
+
+    /// Neither files nor D1 report changes made elsewhere, so this looks for them
+    /// regularly: in the list of tables and in the table that is open. Queries
+    /// are not repeated.
+    pub fn set_auto_refresh(
+        &mut self,
+        seconds: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.auto_refresh = seconds;
+        self.auto_refresh_task = Task::ready(());
+        cx.notify();
+        let Some(seconds) = seconds else {
+            return;
+        };
+        self.refresh(window, cx);
+        self.auto_refresh_task = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(seconds))
+                    .await;
+                let database = this.update_in(cx, |this, window, cx| {
+                    // A dialog may be about to change the row it was opened for.
+                    let idle = !window.has_active_dialog(cx);
+                    this.database.clone().filter(|_| idle)
+                });
+                let database = match database {
+                    Ok(Some(database)) => database,
+                    Ok(None) => continue,
+                    Err(_) => return,
+                };
+                let schema = cx
+                    .background_spawn(async move { Schema::load(&database.reader()?) })
+                    .await;
+                let refreshed = this.update_in(cx, |this, window, cx| match schema {
+                    Ok(schema) => {
+                        if *this.schema.borrow() != schema {
+                            this.set_schema(schema, window, cx);
+                        }
+                        let tab = this.tabs.get(this.active).map(|tab| &tab.view);
+                        if let Some(TabView::Table(table)) = tab {
+                            table.update(cx, |table, cx| table.refresh_quietly(window, cx));
+                        }
+                        true
+                    }
+                    // Trying again would only repeat the message.
+                    Err(error) => {
+                        this.auto_refresh = None;
+                        cx.notify();
+                        notify_error(&error.context(tr!("refresh.stopped")), window, cx);
+                        false
+                    }
+                });
+                if !matches!(refreshed, Ok(true)) {
+                    return;
+                }
+            }
+        });
     }
 
     fn refresh_tables(&mut self, except: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
@@ -589,6 +672,8 @@ impl Workspace {
             .map(|remote| remote.address.clone());
         let dark = cx.theme().is_dark();
         let language_target = this.clone();
+        let refresh_target = this.clone();
+        let auto_refresh = self.auto_refresh;
         TitleBar::new()
             // Windows treats the title bar as a drag area and swallows clicks on it,
             // so every group of buttons has to cover it with `occlude`.
@@ -675,6 +760,46 @@ impl Workspace {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.new_query_here(window, cx);
                                 })),
+                        )
+                        .child(
+                            Button::new("auto-refresh")
+                                .ghost()
+                                .small()
+                                .icon(gpui_kit::assets::IconName::Timer)
+                                .when_some(auto_refresh, |this, seconds| {
+                                    this.label(tr!("unit.seconds", value = seconds))
+                                })
+                                .selected(auto_refresh.is_some())
+                                .tooltip(tr!("refresh.automatically"))
+                                .dropdown_menu(move |menu, _, _| {
+                                    let menu = menu.label(tr!("refresh.automatically"));
+                                    let menu = std::iter::once(None)
+                                        .chain(REFRESH_INTERVALS.map(Some))
+                                        .fold(menu, |menu, seconds| {
+                                            let this = refresh_target.clone();
+                                            let label = match seconds {
+                                                Some(seconds) => {
+                                                    tr!("refresh.every", count = seconds)
+                                                }
+                                                None => tr!("refresh.off"),
+                                            };
+                                            menu.item(
+                                                PopupMenuItem::new(label)
+                                                    .checked(seconds == auto_refresh)
+                                                    .on_click(move |_, window, cx| {
+                                                        _ = this.update(cx, |this, cx| {
+                                                            this.set_auto_refresh(
+                                                                seconds, window, cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            )
+                                        });
+                                    match remote {
+                                        true => menu.separator().label(tr!("refresh.billed")),
+                                        false => menu,
+                                    }
+                                }),
                         )
                         .child(
                             Button::new("read-only")
@@ -1062,6 +1187,16 @@ impl Render for Workspace {
 impl Workspace {
     pub fn database(&self) -> Option<&Database> {
         self.database.as_ref()
+    }
+
+    pub fn selected_object(&self, cx: &App) -> Option<String> {
+        let sidebar = self.sidebar.read(cx);
+        let object = sidebar.delegate().object(sidebar.selected_index()?)?;
+        Some(object.name.clone())
+    }
+
+    pub fn auto_refresh(&self) -> Option<u64> {
+        self.auto_refresh
     }
 
     pub fn is_opening(&self) -> bool {

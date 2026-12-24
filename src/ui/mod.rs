@@ -111,6 +111,7 @@ gpui_kit::assets::icon_assets!(
         LockOpen,
         RotateCcwClock,
         Table2,
+        Timer,
         Trash,
         Zap,
     ]

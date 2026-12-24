@@ -33,6 +33,14 @@ impl Sidebar {
         self.sections.get(ix.section)?.1.get(ix.row)
     }
 
+    pub fn find(&self, name: &str) -> Option<IndexPath> {
+        let mut sections = self.sections.iter().enumerate();
+        sections.find_map(|(section, (_, objects))| {
+            let row = objects.iter().position(|object| object.name == name)?;
+            Some(IndexPath::new(row).section(section))
+        })
+    }
+
     fn filter(&mut self) {
         let query = self.query.trim().to_lowercase();
         self.sections = ObjectKind::ALL

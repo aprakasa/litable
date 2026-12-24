@@ -40,6 +40,13 @@ error.run_before_export: "Exécutez à nouveau cette requête avant d’exporter
 error.busy_open: "Une requête est en cours ou une transaction est ouverte. Terminez-la avant d’ouvrir une autre base de données"
 error.busy_mode: "Une requête est en cours ou une transaction est ouverte. Terminez-la avant de changer de mode"
 
+# Automatic refresh
+refresh.automatically: "Actualiser automatiquement"
+refresh.off: "Désactivé"
+refresh.every: "Toutes les %{count} secondes"
+refresh.billed: "Cloudflare facture les lignes lues à chaque fois"
+refresh.stopped: "L’actualisation automatique s’est arrêtée"
+
 # Cloudflare D1
 d1.connect: "Se connecter à Cloudflare D1…"
 d1.title: "Se connecter à Cloudflare D1"

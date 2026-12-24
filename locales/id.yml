@@ -40,6 +40,13 @@ error.run_before_export: "Jalankan query ini lagi sebelum mengekspor"
 error.busy_open: "Masih ada query berjalan atau transaksi terbuka. Selesaikan dulu sebelum membuka database lain"
 error.busy_mode: "Masih ada query berjalan atau transaksi terbuka. Selesaikan dulu sebelum mengganti mode"
 
+# Automatic refresh
+refresh.automatically: "Segarkan otomatis"
+refresh.off: "Mati"
+refresh.every: "Setiap %{count} detik"
+refresh.billed: "Cloudflare menagih baris yang dibaca setiap kali"
+refresh.stopped: "Penyegaran otomatis berhenti"
+
 # Cloudflare D1
 d1.connect: "Sambungkan ke Cloudflare D1…"
 d1.title: "Sambungkan ke Cloudflare D1"
