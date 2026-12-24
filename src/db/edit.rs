@@ -1,0 +1,324 @@
+//! Changes to a single row. Every change can be shown as SQL before it
+//! runs.
+
+use anyhow::{Context as _, Result, ensure};
+use rusqlite::{Connection, params_from_iter, types::Value};
+
+use super::{
+    schema::{ColumnInfo, RowKey, TableInfo},
+    value::{quote_identifier, value_literal},
+};
+use crate::i18n::tr;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Edit {
+    Update {
+        table: String,
+        key: RowKey,
+        key_values: Vec<Value>,
+        column: String,
+        value: Value,
+    },
+    Insert {
+        table: String,
+        /// Columns that are not listed get their default value.
+        values: Vec<(String, Value)>,
+    },
+    Delete {
+        table: String,
+        key: RowKey,
+        key_values: Vec<Value>,
+    },
+}
+
+impl Edit {
+    pub fn update(
+        table: &TableInfo,
+        key_values: Vec<Value>,
+        column: &str,
+        value: Value,
+    ) -> Result<Self> {
+        Ok(Self::Update {
+            table: table.name.clone(),
+            key: key(table)?,
+            key_values,
+            column: column.to_string(),
+            value,
+        })
+    }
+
+    pub fn delete(table: &TableInfo, key_values: Vec<Value>) -> Result<Self> {
+        Ok(Self::Delete {
+            table: table.name.clone(),
+            key: key(table)?,
+            key_values,
+        })
+    }
+
+    /// SQL with `?` in place of the values, and the values themselves.
+    fn parts(&self) -> (String, Vec<Value>) {
+        match self {
+            Edit::Update {
+                table,
+                key,
+                key_values,
+                column,
+                value,
+            } => {
+                let mut values = vec![value.clone()];
+                values.extend(key_values.iter().cloned());
+                let sql = format!(
+                    "UPDATE {} SET {} = ? WHERE {}",
+                    quote_identifier(table),
+                    quote_identifier(column),
+                    condition(key)
+                );
+                (sql, values)
+            }
+            Edit::Insert { table, values } if values.is_empty() => (
+                format!("INSERT INTO {} DEFAULT VALUES", quote_identifier(table)),
+                vec![],
+            ),
+            Edit::Insert { table, values } => {
+                let columns: Vec<_> = values
+                    .iter()
+                    .map(|(column, _)| quote_identifier(column))
+                    .collect();
+                let sql = format!(
+                    "INSERT INTO {} ({}) VALUES ({})",
+                    quote_identifier(table),
+                    columns.join(", "),
+                    vec!["?"; values.len()].join(", ")
+                );
+                (sql, values.iter().map(|(_, value)| value.clone()).collect())
+            }
+            Edit::Delete {
+                table,
+                key,
+                key_values,
+            } => (
+                format!(
+                    "DELETE FROM {} WHERE {}",
+                    quote_identifier(table),
+                    condition(key)
+                ),
+                key_values.clone(),
+            ),
+        }
+    }
+
+    /// The complete SQL, for people to read.
+    pub fn preview(&self) -> String {
+        let (template, values) = self.parts();
+        let mut values = values.iter();
+        let mut sql = String::new();
+        let mut quoted = false;
+        for ch in template.chars() {
+            match ch {
+                // A `?` inside a quoted name is part of that name.
+                '"' => {
+                    quoted = !quoted;
+                    sql.push(ch);
+                }
+                '?' if !quoted => {
+                    if let Some(value) = values.next() {
+                        sql.push_str(&value_literal(value));
+                    }
+                }
+                _ => sql.push(ch),
+            }
+        }
+        sql.push(';');
+        sql
+    }
+
+    /// Runs the change and makes sure it affects exactly one row.
+    pub fn apply(&self, connection: &mut Connection) -> Result<()> {
+        let (sql, values) = self.parts();
+        let transaction = connection.transaction()?;
+        let changed = transaction.execute(&sql, params_from_iter(values))?;
+        ensure!(changed == 1, tr!("error.row_changed"));
+        transaction.commit()?;
+        Ok(())
+    }
+}
+
+fn key(table: &TableInfo) -> Result<RowKey> {
+    table
+        .row_key
+        .clone()
+        .with_context(|| tr!("error.not_editable", name = table.name))
+}
+
+fn condition(key: &RowKey) -> String {
+    key.columns()
+        .iter()
+        .map(|column| format!("{column} = ?"))
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
+
+/// The type chosen in the edit dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputKind {
+    Text,
+    Integer,
+    Real,
+    Null,
+}
+
+impl InputKind {
+    pub const ALL: [InputKind; 4] = [
+        InputKind::Text,
+        InputKind::Integer,
+        InputKind::Real,
+        InputKind::Null,
+    ];
+
+    pub fn label(self) -> String {
+        match self {
+            InputKind::Text => tr!("edit.kind_text"),
+            InputKind::Integer => "Integer".into(),
+            InputKind::Real => "Real".into(),
+            InputKind::Null => "NULL".into(),
+        }
+    }
+
+    /// A first guess from the column type, following SQLite's affinity rules.
+    pub fn for_column(column: &ColumnInfo) -> Self {
+        let declared = column.declared_type.to_ascii_uppercase();
+        if declared.contains("INT") {
+            InputKind::Integer
+        } else if ["REAL", "FLOA", "DOUB"]
+            .iter()
+            .any(|name| declared.contains(name))
+        {
+            InputKind::Real
+        } else {
+            InputKind::Text
+        }
+    }
+
+    pub fn parse(self, text: &str) -> Result<Value> {
+        Ok(match self {
+            InputKind::Text => Value::Text(text.to_string()),
+            InputKind::Null => Value::Null,
+            InputKind::Integer => Value::Integer(
+                text.trim()
+                    .parse()
+                    .with_context(|| tr!("error.expected_integer"))?,
+            ),
+            InputKind::Real => {
+                let value: f64 = text
+                    .trim()
+                    .parse()
+                    .with_context(|| tr!("error.expected_real"))?;
+                // SQLite silently stores NaN as NULL.
+                ensure!(!value.is_nan(), tr!("error.nan"));
+                Value::Real(value)
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::testing::TempDatabase, *};
+
+    fn count(connection: &Connection, sql: &str) -> i64 {
+        connection.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn updates_and_deletes_exactly_one_row() {
+        let temp = TempDatabase::new("CREATE TABLE a(x); INSERT INTO a VALUES (1), (1), (1);");
+        let mut connection = temp.database.connect().unwrap();
+        let info = TableInfo::load(&connection, "a").unwrap();
+
+        let edit = Edit::update(
+            &info,
+            vec![Value::Integer(2)],
+            "x",
+            Value::Text("it's".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            edit.preview(),
+            "UPDATE \"a\" SET \"x\" = 'it''s' WHERE rowid = 2;"
+        );
+        edit.apply(&mut connection).unwrap();
+        assert_eq!(
+            count(&connection, "SELECT count(*) FROM a WHERE x = 'it''s'"),
+            1
+        );
+
+        let delete = Edit::delete(&info, vec![Value::Integer(2)]).unwrap();
+        delete.apply(&mut connection).unwrap();
+        assert_eq!(count(&connection, "SELECT count(*) FROM a"), 2);
+        // That row no longer exists.
+        assert!(delete.apply(&mut connection).is_err());
+    }
+
+    #[test]
+    fn previews_run_the_same_as_apply() {
+        let temp = TempDatabase::new(
+            "CREATE TABLE \"what?\"(\"k?\" , y, z, PRIMARY KEY(\"k?\", y)) WITHOUT ROWID;
+             INSERT INTO \"what?\" VALUES ('a', 1, 'old'), ('a', 2, 'old');",
+        );
+        let connection = temp.database.connect().unwrap();
+        let info = TableInfo::load(&connection, "what?").unwrap();
+        let key = vec![Value::Text("a".into()), Value::Integer(2)];
+        let edit = Edit::update(&info, key, "z", Value::Text("new?".into())).unwrap();
+        assert_eq!(connection.execute(&edit.preview(), []).unwrap(), 1);
+        assert_eq!(
+            count(&connection, "SELECT y FROM \"what?\" WHERE z = 'new?'"),
+            2
+        );
+    }
+
+    #[test]
+    fn inserts_use_defaults_for_missing_columns() {
+        let temp = TempDatabase::new(
+            "CREATE TABLE a(id INTEGER PRIMARY KEY, x INTEGER DEFAULT 7, needed NOT NULL DEFAULT 'w')",
+        );
+        let mut connection = temp.database.connect().unwrap();
+        for values in [vec![], vec![("x".to_string(), Value::Text("12".into()))]] {
+            Edit::Insert {
+                table: "a".into(),
+                values,
+            }
+            .apply(&mut connection)
+            .unwrap();
+        }
+        // The text "12" becomes an integer because of the column affinity.
+        assert_eq!(
+            count(
+                &connection,
+                "SELECT sum(x) FROM a WHERE typeof(x) = 'integer'"
+            ),
+            19
+        );
+    }
+
+    #[test]
+    fn views_cannot_be_edited() {
+        let temp = TempDatabase::new("CREATE VIEW v AS SELECT 1 AS a");
+        let info = TableInfo::load(&temp.database.reader().unwrap(), "v").unwrap();
+        assert!(Edit::delete(&info, vec![]).is_err());
+    }
+
+    #[test]
+    fn parses_input_by_chosen_kind() {
+        assert_eq!(
+            InputKind::Integer.parse(" 42 ").unwrap(),
+            Value::Integer(42)
+        );
+        assert!(InputKind::Integer.parse("4.2").is_err());
+        assert!(InputKind::Real.parse("NaN").is_err());
+        assert_eq!(
+            InputKind::Text.parse(" 42").unwrap(),
+            Value::Text(" 42".into())
+        );
+        assert_eq!(InputKind::Null.parse("ignored").unwrap(), Value::Null);
+    }
+}
