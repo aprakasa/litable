@@ -1,0 +1,116 @@
+# Litable
+
+[![CI](https://github.com/aprakasa/litable/actions/workflows/ci.yml/badge.svg)](https://github.com/aprakasa/litable/actions/workflows/ci.yml)
+
+A fast, native SQLite viewer and editor for Windows, macOS and Linux. Litable is
+written in Rust with [GPUI](https://gpui.rs) and
+[gpui-kit](https://github.com/longbridge/gpui-kit), so there is no browser engine
+inside. SQLite itself is built in, and nothing else needs to be installed.
+
+![Litable showing a table of products](docs/screenshot.png)
+
+## Features
+
+- **Browse** tables and views page by page, sort by any column, search every
+  column at once, or write your own `WHERE` filter.
+- **Edit** cells, add rows and delete rows. The exact SQL is shown before
+  anything is changed, and every change affects exactly one row.
+- **Query** with completion for tables, columns and aliases. Run one statement
+  or the whole script, stop slow queries, and go back through the history.
+- **Stay safe**: statements such as a `DELETE` without `WHERE` ask first, an open
+  transaction is never lost silently, and read-only mode blocks every change.
+- **Export** tables and full query results to CSV, JSON or SQL.
+- **Inspect** columns, indexes, foreign keys and the SQL behind every object.
+- Light and dark themes, in **English** and **Indonesian**.
+
+## Install
+
+Packages for each version are on the
+[releases page](https://github.com/aprakasa/litable/releases).
+
+| System | Package |
+| --- | --- |
+| Windows 10 or later | `litable-*-windows-x64.zip` or `windows-arm64.zip` |
+| macOS 11 or later | `litable-*-macos-arm64.zip` (Apple silicon) or `macos-x64.zip` (Intel) |
+| Debian 12, Ubuntu 22.04 or later | `litable-*-linux-x64.deb` or `linux-arm64.deb` |
+| Other Linux systems | `litable-*-linux-x64.tar.gz` or `linux-arm64.tar.gz` |
+
+The packages are not signed with a paid certificate yet, so Windows SmartScreen
+and macOS Gatekeeper show a warning the first time. On macOS, allow the app under
+**System Settings → Privacy & Security**. `SHA256SUMS` lists the checksum of
+every file.
+
+Linux needs a working Vulkan driver.
+
+## Use
+
+Drop a database on the window, choose one from the menu, or pass it on the
+command line:
+
+```sh
+litable shop.db
+```
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+O` | Open a database |
+| `Ctrl+T` | New query |
+| `Ctrl+W` | Close the tab |
+| `Ctrl+Enter` | Run the selection or the statement at the cursor |
+| `Ctrl+Shift+Enter` | Run the whole script |
+| `Enter` or double-click | Edit the selected cell |
+| `Delete` | Delete the selected row |
+| `Ctrl+C` | Copy the selected cell |
+
+On macOS, use `Cmd` instead of `Ctrl`.
+
+Settings and query history are stored in `litable/settings.json` inside the
+configuration directory of your system: `%APPDATA%` on Windows,
+`~/Library/Application Support` on macOS and `~/.config` on Linux. Litable makes
+no network connections.
+
+## Build from source
+
+Install [Rust](https://rustup.rs); the right version is picked up from
+`rust-toolchain.toml`. Then install the tools for your system:
+
+- **Windows**: Visual Studio Build Tools with the C++ workload and a Windows SDK.
+- **macOS**: Xcode, including its Metal toolchain.
+- **Debian and Ubuntu**: run `scripts/install-linux-libraries.sh`.
+
+```sh
+cargo run --release
+```
+
+## Develop
+
+```sh
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+cargo deny check   # licenses and known vulnerabilities, needs cargo-deny
+```
+
+| Path | Contents |
+| --- | --- |
+| `src/db` | Everything that talks to SQLite. No interface code, so it is tested directly. |
+| `src/ui` | The window, tabs and dialogs. `src/ui/tests.rs` operates the real window with clicks and keystrokes. |
+| `src/i18n.rs`, `locales` | Languages and their texts. |
+| `scripts`, `packaging` | Packages for each system. |
+
+Every database operation opens its own connection on a background thread, so a
+slow query never freezes the window or another tab.
+
+**Add a language**: copy `locales/en.yml`, translate it, and add the language to
+`Language` in `src/i18n.rs`. The tests check that no text or placeholder is
+missing.
+
+**Commits** follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
+
+**Release**: update `version` in `Cargo.toml`, commit, then push a tag such as
+`v0.2.0`. GitHub Actions builds every package and publishes the release. Run the
+Release workflow by hand to build the packages without publishing them.
+
+## Credits
+
+The interface is inspired by [dbdelve](https://github.com/ShayanAbbas1/dbdelve).
