@@ -2,6 +2,7 @@
 //! without opening a window.
 
 pub mod edit;
+pub mod export;
 pub mod query;
 pub mod schema;
 pub mod sql;
