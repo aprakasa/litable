@@ -118,3 +118,6 @@ The interface is inspired by [dbdelve](https://github.com/ShayanAbbas1/dbdelve).
 ## License
 
 [MIT](LICENSE) © 2026 Arya Prakasa
+
+Every package also contains the licenses of the open source software inside
+Litable, in a folder named `licenses`. `scripts/licenses.py` collects them.
