@@ -4,6 +4,7 @@ pub mod grid;
 pub mod insert_dialog;
 pub mod query_tab;
 pub mod row_panel;
+pub mod sidebar;
 pub mod table_tab;
 
 use std::path::PathBuf;
