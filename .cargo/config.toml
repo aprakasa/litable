@@ -1,0 +1,3 @@
+# GPUI uses deep stacks in debug builds; the default 1 MB on Windows is not enough.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "link-arg=/STACK:8000000"]

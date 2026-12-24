@@ -1,0 +1,53 @@
+[package]
+name = "litable"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "A fast, native SQLite viewer and editor"
+repository = "https://github.com/aprakasa/litable"
+publish = false
+
+[dependencies]
+anyhow = "1"
+csv = "1.4"
+dirs = "7"
+gpui-kit = { version = "1.1.0", features = ["tree-sitter-sql"] }
+lsp-types = "0.97"
+rusqlite = { version = "0.44", features = ["bundled", "column_decltype"] }
+rust-i18n = "4.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[dev-dependencies]
+gpui-kit = { version = "1.1.0", features = ["test-support"] }
+
+[features]
+# Lets scripts control the window. Only for checking the app, never for releases.
+driver = ["gpui-kit/driver"]
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_qualifications = "warn"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+semicolon_if_nothing_returned = "warn"
+redundant_closure_for_method_calls = "warn"
+uninlined_format_args = "warn"
+cloned_instead_of_copied = "warn"
+needless_pass_by_value = "warn"
+explicit_iter_loop = "warn"
+
+# Dependencies are optimized in debug builds too, so the interface stays smooth.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
