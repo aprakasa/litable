@@ -39,6 +39,7 @@ error.generated_column: "Kolom “%{name}” dihitung otomatis, jadi tidak bisa 
 error.run_before_export: "Jalankan query ini lagi sebelum mengekspor"
 error.busy_open: "Masih ada query berjalan atau transaksi terbuka. Selesaikan dulu sebelum membuka database lain"
 error.busy_mode: "Masih ada query berjalan atau transaksi terbuka. Selesaikan dulu sebelum mengganti mode"
+error.file_dialog: "Sistem tidak dapat menampilkan dialog file"
 
 # Automatic refresh
 refresh.automatically: "Segarkan otomatis"
@@ -140,7 +141,6 @@ table.delete_warning: "Baris yang sudah dihapus tidak bisa dikembalikan."
 table.delete: "Hapus"
 
 # Table structure
-structure.label: "Struktur kolom"
 structure.column: "Kolom"
 structure.type: "Tipe"
 structure.required: "Wajib isi"
@@ -178,7 +178,6 @@ query.truncated: "%{count} baris pertama (ekspor untuk mendapatkan semuanya)"
 
 # Workspace
 workspace.open: "Buka database…"
-workspace.open_button: "Buka"
 workspace.create: "Buat database baru…"
 workspace.recent: "Terakhir dibuka"
 workspace.new_query: "Query baru"
@@ -192,7 +191,7 @@ workspace.light_theme: "Tema terang"
 workspace.dark_theme: "Tema gelap"
 workspace.welcome: "Buka database SQLite atau D1"
 workspace.welcome_hint: "Tarik file .db, .sqlite, atau .sqlite3 ke jendela ini, atau pilih dari komputer. Untuk D1, sambungkan ke Cloudflare."
-workspace.close_tab: "Tutup tab"
+workspace.tabs: "Tab yang terbuka"
 workspace.pick_table: "Pilih tabel di sebelah kiri, atau tulis query sendiri"
 workspace.close_title: "Tutup “%{name}”?"
 workspace.close_busy: "Query yang masih berjalan akan dihentikan, dan perubahan dalam transaksi yang belum di-commit akan dibatalkan."

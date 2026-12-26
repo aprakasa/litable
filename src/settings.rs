@@ -2,7 +2,6 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui_kit::{App, BorrowAppContext as _, Global};
 use serde::{Deserialize, Serialize};
 
 use crate::{db::d1::Address, i18n::Language};
@@ -26,8 +25,6 @@ pub struct Settings {
     file: Option<PathBuf>,
 }
 
-impl Global for Settings {}
-
 impl Settings {
     pub fn load() -> Self {
         dirs::config_dir()
@@ -50,13 +47,11 @@ impl Settings {
     }
 
     /// Changes the settings and saves them right away.
-    pub fn update(cx: &mut App, change: impl FnOnce(&mut Settings)) {
-        cx.update_global::<Settings, _>(|settings, _| {
-            change(settings);
-            if let Err(error) = settings.save() {
-                eprintln!("Could not save the settings: {error:#}");
-            }
-        });
+    pub fn update(&mut self, change: impl FnOnce(&mut Settings)) {
+        change(self);
+        if let Err(error) = self.save() {
+            eprintln!("Could not save the settings: {error:#}");
+        }
     }
 
     fn save(&self) -> anyhow::Result<()> {

@@ -22,8 +22,6 @@ LICENSE_FILE = re.compile(
 )
 OWN_LICENSE = re.compile(r"(un)?licen[sc]e|copying", re.I)
 NOT_TEXT = {".rs", ".json", ".toml", ".py", ".js", ".ts", ".c", ".h", ".html", ".svg"}
-# Crates whose license files only cover a part of them: here, the icons.
-INCOMPLETE = {"gpui-kit-assets"}
 # Wayland protocol files carry their license inside.
 PROTOCOL_LICENSE = re.compile(r"<copyright>(.*?)</copyright>", re.S)
 RULE = "=" * 80
@@ -80,7 +78,7 @@ def license_texts(crate):
     own = crate["license_file"] or any(
         path.parent == folder and OWN_LICENSE.match(path.name) for path in files
     )
-    if crate["name"] in INCOMPLETE or not own:
+    if not own:
         texts.append(standard_text(crate))
     for path in sorted(folder.rglob("*.xml")):
         for notice in PROTOCOL_LICENSE.findall(read(path)):

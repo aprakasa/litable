@@ -1,21 +1,7 @@
 //! The data grid shared by table tabs, query results and table structure.
 
-use std::rc::Rc;
+use cpui::{Align, IconName, Key, Response, Shortcut, Sort, SortDirection, TableColumn, Ui};
 
-use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, IntoElement,
-    ParentElement as _, Pixels, SharedString, Styled as _, Window,
-    component::{
-        ActiveTheme as _,
-        menu::PopupMenu,
-        table::{Column, ColumnSort, TableDelegate, TableSelection, TableState},
-    },
-    div,
-    prelude::FluentBuilder as _,
-    px,
-};
-
-use super::{CopyCell, CopyRow, DeleteRow, EditCell, ToggleRowPanel};
 use crate::db::{query::Direction, value::Cell};
 use crate::i18n::tr;
 
@@ -23,63 +9,51 @@ use crate::i18n::tr;
 const MEASURED_ROWS: usize = 100;
 const CHAR_WIDTH: f32 = 7.6;
 
-type SortHandler = Rc<dyn Fn(usize, Option<Direction>, &mut Window, &mut App)>;
+/// What the user did in a grid that its owner has to handle.
+pub enum GridEvent {
+    Sort(Option<(usize, Direction)>),
+    /// Double click or Enter on the selected cell.
+    Activate,
+    Delete,
+    ToggleRowPanel,
+}
+
+/// The commands a right click offers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Menu {
+    None,
+    Read,
+    Edit,
+}
 
 #[derive(Default)]
 pub struct Grid {
-    columns: Vec<SharedString>,
-    widths: Vec<Pixels>,
+    columns: Vec<String>,
+    /// The width of each column that fits its contents.
+    fitting: Vec<f32>,
+    /// The widths set by the user, or -1 for the fitting width.
+    widths: Vec<f32>,
     numeric: Vec<bool>,
     rows: Vec<Vec<Cell>>,
     sort: Option<(usize, Direction)>,
-    on_sort: Option<SortHandler>,
-    /// The owner of the grid, which handles the commands of the context menu.
-    menu_target: Option<FocusHandle>,
-    editable: bool,
-    loading: bool,
-    /// A function, so the text follows a change of language.
-    empty_message: Option<fn() -> String>,
+    row: Option<usize>,
+    column: usize,
+    scroll_to_top: bool,
+    /// The table as it was in the last frame.
+    response: Option<Response>,
+    take_focus: bool,
+    /// How far it was scrolled in the last frame. CPUI forgets it while another tab is shown.
+    offset: f32,
+    restore: bool,
 }
 
 impl Grid {
-    pub fn new(empty_message: fn() -> String) -> Self {
-        Self {
-            empty_message: Some(empty_message),
-            ..Default::default()
-        }
-    }
-
-    pub fn on_sort(
-        mut self,
-        handler: impl Fn(usize, Option<Direction>, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.on_sort = Some(Rc::new(handler));
-        self
-    }
-
-    pub fn menu_target(mut self, target: FocusHandle) -> Self {
-        self.menu_target = Some(target);
-        self
-    }
-
-    pub fn set_editable(&mut self, editable: bool) {
-        self.editable = editable;
-    }
-
-    pub fn set_loading(&mut self, loading: bool) {
-        self.loading = loading;
-    }
-
-    pub fn set_empty_message(&mut self, message: fn() -> String) {
-        self.empty_message = Some(message);
-    }
-
     pub fn set_sort(&mut self, sort: Option<(usize, Direction)>) {
         self.sort = sort;
     }
 
     /// Replaces the contents. Column widths are kept while the columns stay the same.
-    pub fn set_data(&mut self, columns: Vec<SharedString>, rows: Vec<Vec<Cell>>) {
+    pub fn set_data(&mut self, columns: Vec<String>, rows: Vec<Vec<Cell>>) {
         self.numeric = (0..columns.len())
             .map(|ix| {
                 let mut values = rows
@@ -91,7 +65,7 @@ impl Grid {
             })
             .collect();
         if self.columns != columns {
-            self.widths = columns
+            self.fitting = columns
                 .iter()
                 .enumerate()
                 .map(|(ix, name)| {
@@ -102,21 +76,31 @@ impl Grid {
                         .chain([name.chars().count() + 4])
                         .max()
                         .unwrap_or_default();
-                    px((longest as f32 * CHAR_WIDTH + 20.).clamp(72., 360.))
+                    (longest as f32 * CHAR_WIDTH + 20.).clamp(72., 360.)
                 })
                 .collect();
+            self.widths = vec![];
         }
         self.columns = columns;
         self.rows = rows;
     }
 
-    pub fn set_widths(&mut self, widths: &[Pixels]) {
-        if widths.len() == self.widths.len() {
-            self.widths = widths.to_vec();
-        }
+    pub fn clear_selection(&mut self) {
+        self.row = None;
+        self.column = 0;
     }
 
-    pub fn columns(&self) -> &[SharedString] {
+    pub fn scroll_to_top(&mut self) {
+        self.scroll_to_top = true;
+    }
+
+    /// Moves the keyboard to the grid in the next frame.
+    pub fn focus(&mut self) {
+        self.take_focus = true;
+        self.restore = true;
+    }
+
+    pub fn columns(&self) -> &[String] {
         &self.columns
     }
 
@@ -124,202 +108,253 @@ impl Grid {
         &self.rows
     }
 
-    pub fn cell(&self, row: usize, column: usize) -> Option<&Cell> {
-        self.rows.get(row)?.get(column)
-    }
-}
-
-impl TableDelegate for Grid {
-    fn columns_count(&self, _: &App) -> usize {
-        self.columns.len()
+    pub fn selected_row(&self) -> Option<usize> {
+        self.row.filter(|row| *row < self.rows.len())
     }
 
-    fn rows_count(&self, _: &App) -> usize {
-        self.rows.len()
+    pub fn selected_cell(&self) -> Option<(usize, usize)> {
+        let row = self.selected_row()?;
+        (self.column < self.columns.len()).then_some((row, self.column))
     }
 
-    fn column(&self, col_ix: usize, _: &App) -> Column {
-        // Query results can repeat a column name, so the position is part of the key.
-        let name = self.columns[col_ix].clone();
-        let column = Column::new(format!("{col_ix}:{name}"), name)
-            .width(self.widths[col_ix])
-            .min_width(px(48.))
-            .max_width(px(1200.))
-            .movable(false);
-        let column = if self.numeric[col_ix] {
-            column.text_right()
-        } else {
-            column
-        };
-        if self.on_sort.is_none() {
-            return column;
+    fn width(&self, column: usize) -> f32 {
+        match self.widths.get(column) {
+            Some(width) if *width >= 0. => *width,
+            _ => self.fitting[column],
         }
-        column.sort(match self.sort {
-            Some((ix, Direction::Ascending)) if ix == col_ix => ColumnSort::Ascending,
-            Some((ix, Direction::Descending)) if ix == col_ix => ColumnSort::Descending,
-            _ => ColumnSort::Default,
+    }
+
+    /// The column at a distance from the left edge of the first one.
+    fn column_at(&self, x: f32) -> Option<usize> {
+        let mut end = 0.;
+        (0..self.columns.len()).find(|column| {
+            end += self.width(*column);
+            x < end
         })
     }
 
-    fn perform_sort(
+    pub fn show(
         &mut self,
-        col_ix: usize,
-        sort: ColumnSort,
-        window: &mut Window,
-        cx: &mut Context<TableState<Self>>,
-    ) {
-        let direction = match sort {
-            ColumnSort::Default => None,
-            ColumnSort::Ascending => Some(Direction::Ascending),
-            ColumnSort::Descending => Some(Direction::Descending),
-        };
-        self.sort = direction.map(|direction| (col_ix, direction));
-        if let Some(on_sort) = self.on_sort.clone() {
-            // The table is being updated, so its owner can only read it later.
-            window.defer(cx, move |window, cx| on_sort(col_ix, direction, window, cx));
+        ui: &mut Ui<'_>,
+        sortable: bool,
+        menu: Menu,
+        empty: &str,
+    ) -> Option<GridEvent> {
+        if self.columns.is_empty() {
+            return None;
         }
-    }
+        let mut event = None;
+        let focused = self.response.is_some_and(|table| table.focused());
+        if focused && self.row.is_some() {
+            // The table itself only knows rows, and would scroll instead.
+            if ui.take_key(Key::Left) {
+                self.column = self.column.saturating_sub(1);
+            }
+            if ui.take_key(Key::Right) {
+                self.column = (self.column + 1).min(self.columns.len() - 1);
+            }
+        }
 
-    fn render_td(
-        &mut self,
-        row_ix: usize,
-        col_ix: usize,
-        _: &mut Window,
-        cx: &mut Context<TableState<Self>>,
-    ) -> impl IntoElement {
-        let cell = self.cell(row_ix, col_ix);
-        let muted = matches!(cell, None | Some(Cell::Null | Cell::Blob { .. }));
-        div()
-            .w_full()
-            .truncate()
-            .when(self.numeric[col_ix], gpui_kit::Styled::text_right)
-            .when(muted, |this| {
-                this.italic().text_color(cx.theme().muted_foreground)
+        let columns: Vec<_> = self
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(ix, name)| {
+                let column = TableColumn::new(name).w(self.fitting[ix]).resizable();
+                let column = match self.numeric[ix] {
+                    true => column.align(Align::End),
+                    false => column,
+                };
+                if sortable { column.sortable() } else { column }
             })
-            .child(cell.map(Cell::preview).unwrap_or_default())
-    }
-
-    fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
-        self.cell(row_ix, col_ix).map(|cell| cell.preview().into())
-    }
-
-    fn cell_text(&self, row_ix: usize, col_ix: usize, _: &App) -> String {
-        self.cell(row_ix, col_ix)
-            .map(Cell::full)
-            .unwrap_or_default()
-    }
-
-    fn context_menu(
-        &mut self,
-        _: usize,
-        menu: PopupMenu,
-        _: &mut Window,
-        _: &mut Context<TableState<Self>>,
-    ) -> PopupMenu {
-        let Some(target) = self.menu_target.clone() else {
-            return menu;
-        };
-        let menu = menu
-            .action_context(target)
-            .menu(tr!("grid.copy_cell"), Box::new(CopyCell))
-            .menu(tr!("grid.copy_row"), Box::new(CopyRow))
-            .separator()
-            .menu(tr!("grid.show_row_panel"), Box::new(ToggleRowPanel));
-        if !self.editable {
-            return menu;
+            .collect();
+        let mut sort = self.sort.map(|(column, direction)| match direction {
+            Direction::Ascending => Sort::ascending(column),
+            Direction::Descending => Sort::descending(column),
+        });
+        let theme = ui.theme();
+        let selected = self.selected_cell();
+        let rows = &self.rows;
+        let numeric = &self.numeric;
+        let table = ui
+            .table(&columns, rows.len())
+            .row_height(28)
+            .h_fill()
+            .selected(&mut self.row)
+            .column_widths(&mut self.widths)
+            .sort(&mut sort)
+            .show(|row, ix| {
+                for (column, cell) in rows[ix].iter().enumerate() {
+                    let muted = matches!(cell, Cell::Null | Cell::Blob { .. });
+                    let current = selected == Some((ix, column));
+                    if !current {
+                        row.text(cell.preview())
+                            .when(muted, |text| text.muted().italic());
+                        continue;
+                    }
+                    row.cell(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .py(2)
+                            .rounded(2)
+                            .ring(2, theme.accent)
+                            .when(numeric[column], cpui::Container::justify_end)
+                            .children(|ui| {
+                                ui.text(cell.preview())
+                                    .truncate()
+                                    .when(muted, |text| text.muted().italic());
+                            });
+                    });
+                }
+            });
+        let response = table.response();
+        self.response = Some(response);
+        let restore = std::mem::take(&mut self.restore);
+        if std::mem::take(&mut self.scroll_to_top) {
+            ui.set_scroll_offset(&response, 0);
+        } else if restore {
+            ui.set_scroll_offset(&response, self.offset);
+        } else {
+            self.offset = ui.scroll_offset(&response);
         }
-        menu.separator()
-            .menu(tr!("grid.edit_cell"), Box::new(EditCell))
-            .menu(tr!("grid.delete_row"), Box::new(DeleteRow))
-    }
-
-    fn render_empty(
-        &mut self,
-        _: &mut Window,
-        cx: &mut Context<TableState<Self>>,
-    ) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .items_center()
+        if std::mem::take(&mut self.take_focus) {
+            ui.focus(&response);
+        }
+        if table.sort_changed() {
+            self.sort = sort.map(|sort| match sort.direction {
+                SortDirection::Ascending => (sort.column, Direction::Ascending),
+                SortDirection::Descending => (sort.column, Direction::Descending),
+            });
+            event = Some(GridEvent::Sort(self.sort));
+        }
+        let pointed = response.pressed()
+            || response.clicked()
+            || response.double_clicked()
+            || response.secondary_clicked();
+        if pointed && let Some((x, _)) = ui.pointer() {
+            let x = x - response.rect().x + ui.scroll_offset_x(&response);
+            if let Some(column) = self.column_at(x)
+                && column != self.column
+            {
+                self.column = column;
+                ui.request_repaint();
+            }
+        }
+        if table.activated().is_some() {
+            event = Some(GridEvent::Activate);
+        }
+        if response.focused() {
+            if ui.shortcut_pressed(Shortcut::command('c')) || ui.key_pressed(Key::Copy) {
+                self.copy_cell(ui);
+            }
+            if ui.shortcut_pressed(Shortcut::command('c').shift()) {
+                self.copy_row(ui);
+            }
+            if ui.key_pressed(Key::F2) {
+                event = Some(GridEvent::Activate);
+            }
+            if ui.key_pressed(Key::Delete) {
+                event = Some(GridEvent::Delete);
+            }
+        }
+        if menu != Menu::None && self.selected_row().is_some() {
+            ui.context_menu(&response).children(|ui| {
+                if ui
+                    .menu_item(tr!("grid.copy_cell"))
+                    .icon(IconName::Copy)
+                    .clicked()
+                {
+                    self.copy_cell(ui);
+                }
+                if ui.menu_item(tr!("grid.copy_row")).clicked() {
+                    self.copy_row(ui);
+                }
+                ui.menu_separator();
+                if ui.menu_item(tr!("grid.show_row_panel")).clicked() {
+                    event = Some(GridEvent::ToggleRowPanel);
+                }
+                if menu == Menu::Edit {
+                    ui.menu_separator();
+                    if ui.menu_item(tr!("grid.edit_cell")).clicked() {
+                        event = Some(GridEvent::Activate);
+                    }
+                    if ui.menu_item(tr!("grid.delete_row")).danger().clicked() {
+                        event = Some(GridEvent::Delete);
+                    }
+                }
+            });
+        }
+        if self.rows.is_empty() {
+            let area = response.rect();
+            ui.overlay(cpui::Place::At(
+                area.x + 16.,
+                area.y + (area.h / 2.).max(40.),
+            ))
+            .w((area.w - 32.).max(0.))
             .justify_center()
-            .text_color(cx.theme().muted_foreground)
-            .children(self.empty_message.map(|message| message()))
-    }
-
-    fn loading(&self, _: &App) -> bool {
-        self.loading
-    }
-}
-
-/// A grid with cell selection, configured the same way in every tab.
-pub fn new_table<T: 'static>(
-    grid: Grid,
-    window: &mut Window,
-    cx: &mut Context<T>,
-) -> Entity<TableState<Grid>> {
-    let table = cx.new(|cx| {
-        TableState::new(grid, window, cx)
-            .cell_selectable(true)
-            .row_selectable(true)
-            .col_selectable(false)
-            .col_movable(false)
-    });
-    // A right click also selects the cell, so the menu commands have a clear target.
-    // Column widths are remembered because `refresh` rebuilds every column.
-    cx.subscribe(&table, |_, table, event: &TableEvent, cx| match event {
-        TableEvent::RightClickedCell(row, column) => {
-            table.update(cx, |table, cx| table.set_selected_cell(*row, *column, cx));
+            .children(|ui| {
+                ui.text(empty).muted();
+            });
         }
-        TableEvent::ColumnWidthsChanged(widths) => {
-            table.update(cx, |table, _| table.delegate_mut().set_widths(widths));
+        event
+    }
+
+    fn copy_cell(&self, ui: &mut Ui<'_>) {
+        if let Some((row, column)) = self.selected_cell() {
+            ui.copy_text(self.rows[row][column].full());
         }
-        _ => {}
-    })
-    .detach();
-    table
-}
+    }
 
-use gpui_kit::component::table::TableEvent;
-
-/// The selected row, whether through a cell or a row header.
-pub fn selected_row(table: &TableState<Grid>) -> Option<usize> {
-    let row = match table.selection() {
-        TableSelection::Row(row) | TableSelection::Cell(row, _) => row,
-        _ => return None,
-    };
-    (row < table.delegate().rows().len()).then_some(row)
-}
-
-pub fn copy_cell(table: &Entity<TableState<Grid>>, cx: &mut App) {
-    let table = table.read(cx);
-    let text = match table.selection() {
-        TableSelection::Cell(row, column) => table.delegate().cell(row, column).map(Cell::full),
-        TableSelection::Row(row) => row_text(table.delegate(), row),
-        _ => None,
-    };
-    if let Some(text) = text {
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    /// Copies one row separated by tabs, ready to paste into a spreadsheet.
+    fn copy_row(&self, ui: &mut Ui<'_>) {
+        if let Some(row) = self.selected_row() {
+            ui.copy_text(row_text(&self.rows[row]));
+        }
     }
 }
 
-/// Copies one row separated by tabs, ready to paste into a spreadsheet.
-pub fn copy_row(table: &Entity<TableState<Grid>>, cx: &mut App) {
-    let table = table.read(cx);
-    if let Some(text) = selected_row(table).and_then(|row| row_text(table.delegate(), row)) {
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-    }
-}
-
-fn row_text(grid: &Grid, row: usize) -> Option<String> {
-    let cells: Vec<_> = grid
-        .rows()
-        .get(row)?
+fn row_text(row: &[Cell]) -> String {
+    let cells: Vec<_> = row
         .iter()
         .map(|cell| match cell {
             Cell::Null => String::new(),
             cell => cell.full().replace(['\t', '\n', '\r'], " "),
         })
         .collect();
-    Some(cells.join("\t"))
+    cells.join("\t")
+}
+
+#[cfg(test)]
+impl Grid {
+    pub fn select(&mut self, row: usize, column: usize) {
+        self.row = Some(row);
+        self.column = column;
+    }
+
+    pub fn offset(&self) -> f32 {
+        self.offset
+    }
+
+    pub fn column_texts(&self, column: usize) -> Vec<String> {
+        self.rows.iter().map(|row| row[column].preview()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_column_under_the_pointer() {
+        let mut grid = Grid::default();
+        let row = vec![Cell::Integer(1), Cell::Text("a\tb".into()), Cell::Null];
+        grid.set_data(vec!["id".into(), "name".into(), "x".into()], vec![row]);
+        let first = grid.width(0);
+        assert_eq!(grid.column_at(first - 1.), Some(0));
+        assert_eq!(grid.column_at(first + 1.), Some(1));
+        assert_eq!(grid.column_at(10_000.), None);
+        grid.widths = vec![200., -1., -1.];
+        assert_eq!(grid.column_at(first + 1.), Some(0));
+        assert_eq!(row_text(&grid.rows[0]), "1\ta b\t");
+    }
 }

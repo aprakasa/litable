@@ -1,0 +1,129 @@
+//! The dialogs, of which at most one is open.
+
+use cpui::Ui;
+
+use super::{Shared, d1_dialog::D1Dialog, edit_dialog::EditDialog, insert_dialog::InsertDialog};
+use crate::db::{Database, d1::Remote, edit::Edit};
+use crate::i18n::tr;
+
+pub enum Dialog {
+    Edit(Box<EditDialog>),
+    Insert(InsertDialog),
+    D1(D1Dialog),
+    Confirm(Confirm),
+}
+
+/// A question before something that cannot be undone.
+pub struct Confirm {
+    pub title: String,
+    pub description: String,
+    pub sql: Option<String>,
+    pub confirm: String,
+    pub action: Action,
+}
+
+#[derive(Clone)]
+pub enum Action {
+    Apply {
+        tab: u64,
+        database: Database,
+        edit: Edit,
+    },
+    Run {
+        tab: u64,
+        statements: Vec<String>,
+    },
+    CloseTab(u64),
+    Quit,
+}
+
+/// How a dialog ended.
+pub enum Outcome {
+    Cancelled,
+    /// A tab's data was changed.
+    Saved(u64),
+    Connect(Remote),
+    Confirmed(Action),
+}
+
+impl Dialog {
+    pub fn show(&mut self, ui: &mut Ui<'_>, key: u64, shared: &mut Shared) -> Option<Outcome> {
+        let title = match self {
+            Dialog::Edit(dialog) => dialog.title(),
+            Dialog::Insert(dialog) => dialog.title(),
+            Dialog::D1(_) => tr!("d1.title"),
+            Dialog::Confirm(confirm) => confirm.title.clone(),
+        };
+        let outcome = ui.dialog(key).title(title).children(|ui| {
+            ui.column().w_fill().gap(12).children(|ui| match self {
+                Dialog::Edit(dialog) => dialog.show(ui, shared),
+                Dialog::Insert(dialog) => dialog.show(ui, shared),
+                Dialog::D1(dialog) => dialog.show(ui, shared),
+                Dialog::Confirm(confirm) => confirm.show(ui),
+            })
+        });
+        if ui.dialog_dismissed(key) {
+            return Some(Outcome::Cancelled);
+        }
+        outcome.flatten()
+    }
+}
+
+impl Confirm {
+    fn show(&self, ui: &mut Ui<'_>) -> Option<Outcome> {
+        ui.text(&self.description).w_fill().muted();
+        if let Some(sql) = &self.sql {
+            sql_preview(ui, sql);
+        }
+        match footer(ui, &self.confirm, true, false) {
+            Some(true) => Some(Outcome::Confirmed(self.action.clone())),
+            Some(false) => Some(Outcome::Cancelled),
+            None => None,
+        }
+    }
+}
+
+/// The buttons of a dialog. Returns `true` to go on and `false` to cancel.
+pub fn footer(ui: &mut Ui<'_>, confirm: &str, danger: bool, busy: bool) -> Option<bool> {
+    ui.row().w_fill().gap(8).justify_end().children(|ui| {
+        let cancel = ui.button(tr!("common.cancel")).outline();
+        // Something dangerous needs a deliberate choice, not just Enter.
+        let cancel = cancel.response();
+        if danger {
+            ui.focus_on_open(&cancel);
+        }
+        if cancel.clicked() {
+            return Some(false);
+        }
+        let button = ui.button(confirm).loading(busy);
+        let button = if danger {
+            button.danger()
+        } else {
+            button.primary()
+        };
+        button.clicked().then_some(true)
+    })
+}
+
+/// A box with the SQL that is about to run.
+pub fn sql_preview(ui: &mut Ui<'_>, sql: &str) {
+    const MAX_CHARS: usize = 1500;
+    let shown = match sql.char_indices().nth(MAX_CHARS) {
+        Some((end, _)) => &sql[..end],
+        None => sql,
+    };
+    let more = if shown.len() < sql.len() { "…" } else { "" };
+    ui.column()
+        .w_fill()
+        .max_h(160)
+        .overflow_hidden()
+        .p(8)
+        .rounded_md()
+        .bg_muted()
+        .children(|ui| {
+            ui.text(format_args!("{shown}{more}"))
+                .w_fill()
+                .text_sm()
+                .mono();
+        });
+}

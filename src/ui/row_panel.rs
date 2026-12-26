@@ -1,16 +1,6 @@
 //! The side panel that shows one row in full.
 
-use gpui_kit::{
-    AnyElement, App, ClipboardItem, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _,
-    component::{
-        ActiveTheme as _, IconName, Sizable as _,
-        button::{Button, ButtonVariants as _},
-        h_flex, v_flex,
-    },
-    div,
-    prelude::FluentBuilder as _,
-};
+use cpui::{IconName, Ui};
 
 use super::grid::Grid;
 use crate::db::value::{Cell, hex};
@@ -19,66 +9,45 @@ use crate::i18n::tr;
 /// Longer text is cut off on screen; the copy button still copies all of it.
 const MAX_CHARS: usize = 20_000;
 
-pub fn row_panel(grid: &Grid, row: Option<usize>, cx: &App) -> AnyElement {
-    let muted = cx.theme().muted_foreground;
-    let Some((row_ix, row)) = row.and_then(|ix| Some((ix, grid.rows().get(ix)?))) else {
-        return div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_4()
-            .text_sm()
-            .text_color(muted)
-            .child(tr!("row_panel.empty"))
-            .into_any_element();
+pub fn row_panel(ui: &mut Ui<'_>, grid: &Grid) {
+    let Some(row_ix) = grid.selected_row() else {
+        ui.column().fill().p(16).center().children(|ui| {
+            ui.text(tr!("row_panel.empty")).text_sm().muted();
+        });
+        return;
     };
-    v_flex()
-        .id("row-panel")
-        .size_full()
-        .overflow_y_scroll()
-        .p_3()
-        .gap_3()
-        .children(
-            grid.columns()
-                .iter()
-                .zip(row)
-                .enumerate()
-                .map(|(ix, (name, cell))| {
-                    let copy = cell.full();
-                    v_flex()
-                        .gap_1()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(div().flex_1().truncate().child(name.clone()))
-                                .child(cell.type_name())
-                                .child(
-                                    Button::new(("copy-field", row_ix * grid.columns().len() + ix))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Copy)
-                                        .tooltip(tr!("row_panel.copy"))
-                                        .on_click(move |_, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy.clone(),
-                                            ));
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .text_sm()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .when(cell.is_null(), |this| this.italic().text_color(muted))
-                                .child(display(cell)),
-                        )
-                }),
-        )
-        .into_any_element()
+    // Another row starts at the top again.
+    ui.key(row_ix, |ui| {
+        ui.scroll().fill().p(12).gap(12).children(|ui| {
+            for (ix, (name, cell)) in grid.columns().iter().zip(&grid.rows()[row_ix]).enumerate() {
+                ui.key(ix, |ui| {
+                    ui.column().w_fill().gap(4).children(|ui| {
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.text(name).text_size(12).muted().truncate();
+                            ui.spacer();
+                            ui.text(cell.type_name()).text_size(12).muted();
+                            let copy = ui
+                                .button(tr!("row_panel.copy"))
+                                .icon(IconName::Copy)
+                                .icon_only()
+                                .ghost()
+                                .small()
+                                .tooltip(tr!("row_panel.copy"));
+                            if copy.clicked() {
+                                ui.copy_text(cell.full());
+                            }
+                        });
+                        ui.text(display(cell))
+                            .w_fill()
+                            .text_sm()
+                            .mono()
+                            .selectable()
+                            .when(cell.is_null(), |text| text.muted().italic());
+                    });
+                });
+            }
+        });
+    });
 }
 
 fn display(cell: &Cell) -> String {

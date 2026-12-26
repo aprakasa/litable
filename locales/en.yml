@@ -39,6 +39,7 @@ error.generated_column: "Column “%{name}” is generated, so it cannot be edit
 error.run_before_export: "Run this query again before exporting"
 error.busy_open: "A query is still running or a transaction is open. Finish it before opening another database"
 error.busy_mode: "A query is still running or a transaction is open. Finish it before changing the mode"
+error.file_dialog: "The system could not show the file dialog"
 
 # Automatic refresh
 refresh.automatically: "Refresh automatically"
@@ -140,7 +141,6 @@ table.delete_warning: "Deleted rows cannot be restored."
 table.delete: "Delete"
 
 # Table structure
-structure.label: "Column structure"
 structure.column: "Column"
 structure.type: "Type"
 structure.required: "Required"
@@ -178,7 +178,6 @@ query.truncated: "First %{count} rows (export to get all of them)"
 
 # Workspace
 workspace.open: "Open database…"
-workspace.open_button: "Open"
 workspace.create: "New database…"
 workspace.recent: "Recent"
 workspace.new_query: "New query"
@@ -192,7 +191,7 @@ workspace.light_theme: "Light theme"
 workspace.dark_theme: "Dark theme"
 workspace.welcome: "Open a SQLite or D1 database"
 workspace.welcome_hint: "Drop a .db, .sqlite or .sqlite3 file here, or choose one from your computer. For D1, connect to Cloudflare."
-workspace.close_tab: "Close tab"
+workspace.tabs: "Open tabs"
 workspace.pick_table: "Choose a table on the left, or write your own query"
 workspace.close_title: "Close “%{name}”?"
 workspace.close_busy: "Running queries will be stopped, and changes in an uncommitted transaction will be rolled back."

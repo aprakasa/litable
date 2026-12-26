@@ -1,27 +1,12 @@
 //! The dialog that connects to Cloudflare and picks a D1 database.
 
-use std::rc::Rc;
+use anyhow::{Context as _, Result};
+use cpui::{IconName, Ui};
 
-use anyhow::Context as _;
-use gpui_kit::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window,
-    component::{
-        ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
-        alert::Alert,
-        button::{Button, ButtonVariants as _},
-        dialog::DialogFooter,
-        h_flex,
-        input::{Input, InputEvent, InputState},
-        v_flex,
-    },
-    div,
-    prelude::FluentBuilder as _,
-    px, relative,
+use super::{
+    Job, Shared,
+    dialog::{Outcome, footer},
 };
-
-use super::notify_error;
 use crate::{
     db::{
         d1::{self, Address, ApiToken, Listed, Remote},
@@ -29,10 +14,7 @@ use crate::{
     },
     i18n::tr,
     secrets,
-    settings::Settings,
 };
-
-pub type Chosen = Rc<dyn Fn(Remote, &mut Window, &mut App)>;
 
 /// The databases of the account that was just connected.
 struct Connection {
@@ -41,297 +23,199 @@ struct Connection {
     databases: Vec<Listed>,
 }
 
+/// The connection, and whether its token could be saved.
+type Connected = (Connection, Result<()>);
+
 pub struct D1Dialog {
-    account: Entity<InputState>,
-    token: Entity<InputState>,
+    account: String,
+    token: String,
     connection: Option<Connection>,
     /// The last account used, whose token is probably saved.
     saved_account: Option<String>,
-    error: Option<SharedString>,
-    connecting: bool,
-    chosen: Chosen,
-    _subscriptions: Vec<Subscription>,
+    error: Option<String>,
+    connecting: Option<Job<Result<Connected>>>,
+    forgetting: Option<Job<Result<()>>>,
+    opened: bool,
 }
 
 impl D1Dialog {
-    pub fn open(chosen: Chosen, window: &mut Window, cx: &mut App) {
-        let saved_account = cx
-            .global::<Settings>()
+    pub fn new(shared: &Shared) -> Self {
+        let saved_account = shared
+            .settings
             .d1
             .first()
             .map(|address| address.account.clone());
-        let view = cx.new(|cx| {
-            let account = cx.new(|cx| {
-                InputState::new(window, cx).default_value(saved_account.clone().unwrap_or_default())
-            });
-            let token = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .masked(true)
-                    .placeholder(match &saved_account {
-                        Some(_) => tr!("d1.token_saved"),
-                        None => String::new(),
-                    })
-            });
-            let subscriptions = [&account, &token]
-                .map(|input| {
-                    cx.subscribe(input, |this: &mut Self, _, event, cx| {
-                        if matches!(event, InputEvent::Change) {
-                            // The list belongs to what was typed before.
-                            this.connection = None;
-                            this.error = None;
-                            cx.notify();
-                        }
-                    })
-                })
-                .into();
-            Self {
-                account,
-                token,
-                connection: None,
-                saved_account,
-                error: None,
-                connecting: false,
-                chosen,
-                _subscriptions: subscriptions,
-            }
-        });
-        let first = match &view.read(cx).saved_account {
-            Some(_) => view.read(cx).token.clone(),
-            None => view.read(cx).account.clone(),
-        };
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let connecting = view.read(cx).connecting;
-            dialog
-                .title(tr!("d1.title"))
-                .w(px(520.))
-                .child(view.clone())
-                // Enter connects; choosing a database closes the dialog.
-                .on_ok({
-                    let view = view.clone();
-                    move |_, window, cx| {
-                        view.update(cx, |view, cx| view.connect(window, cx));
-                        false
-                    }
-                })
-                .footer(
-                    DialogFooter::new()
-                        .child(
-                            Button::new("cancel-d1")
-                                .outline()
-                                .label(tr!("common.cancel"))
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("connect-d1")
-                                .primary()
-                                .label(tr!("d1.show_databases"))
-                                .loading(connecting)
-                                .on_click({
-                                    let view = view.clone();
-                                    move |_, window, cx| {
-                                        view.update(cx, |view, cx| view.connect(window, cx));
-                                    }
-                                }),
-                        ),
-                )
-        });
-        first.update(cx, |input, cx| input.focus(window, cx));
+        Self {
+            account: saved_account.clone().unwrap_or_default(),
+            token: String::new(),
+            connection: None,
+            saved_account,
+            error: None,
+            connecting: None,
+            forgetting: None,
+            opened: false,
+        }
     }
 
-    fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.connecting {
+    fn connect(&mut self, shared: &Shared) {
+        if self.connecting.is_some() {
             return;
         }
-        let account = self.account.read(cx).value().trim().to_lowercase();
-        let typed = self.token.read(cx).value().trim().to_string();
+        let account = self.account.trim().to_lowercase();
+        let typed = self.token.trim().to_string();
         if !d1::is_account_id(&account) {
-            self.error = Some(tr!("d1.invalid_account").into());
-            cx.notify();
+            self.error = Some(tr!("d1.invalid_account"));
             return;
         }
-        self.connecting = true;
         self.error = None;
         self.connection = None;
-        cx.notify();
-        cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    let token = match &typed[..] {
-                        "" => secrets::load(&account)?.with_context(|| tr!("d1.no_token"))?,
-                        typed => ApiToken::new(typed),
-                    };
-                    let databases = d1::list(&account, &token)?;
-                    // Only a token that works is worth keeping.
-                    let saved = match &typed[..] {
-                        "" => Ok(()),
-                        _ => secrets::save(&account, &token),
-                    };
-                    let connection = Connection {
-                        account,
-                        token,
-                        databases,
-                    };
-                    anyhow::Ok((connection, saved))
-                })
-                .await;
-            _ = this.update_in(cx, |this, window, cx| {
-                this.connecting = false;
-                match result {
-                    Ok((connection, saved)) => {
-                        this.connection = Some(connection);
-                        if let Err(error) = saved {
-                            let error = error.context(tr!("d1.token_not_saved"));
-                            notify_error(&error, window, cx);
-                        }
-                    }
-                    Err(error) => this.error = Some(crate::db::message(&error).into()),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        self.connecting = Some(shared.run(move || {
+            let token = match &typed[..] {
+                "" => secrets::load(&account)?.with_context(|| tr!("d1.no_token"))?,
+                typed => ApiToken::new(typed),
+            };
+            let databases = d1::list(&account, &token)?;
+            // Only a token that works is worth keeping.
+            let saved = match &typed[..] {
+                "" => Ok(()),
+                _ => secrets::save(&account, &token),
+            };
+            let connection = Connection {
+                account,
+                token,
+                databases,
+            };
+            Ok((connection, saved))
+        }));
     }
 
-    fn choose(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(connection) = &self.connection else {
+    /// Removes the token and every trace of the account from the settings.
+    fn forget(&mut self, shared: &mut Shared) {
+        let Some(account) = self.saved_account.take() else {
             return;
         };
-        let Some(database) = connection.databases.get(ix) else {
-            return;
-        };
-        let remote = Remote {
+        self.connection = None;
+        self.account.clear();
+        self.token.clear();
+        shared
+            .settings
+            .update(|settings| settings.forget_d1_account(&account));
+        self.forgetting = Some(shared.run(move || secrets::delete(&account)));
+    }
+
+    pub fn show(&mut self, ui: &mut Ui<'_>, shared: &mut Shared) -> Option<Outcome> {
+        match Job::poll(&mut self.connecting) {
+            Some(Ok((connection, saved))) => {
+                self.connection = Some(connection);
+                if let Err(error) = saved {
+                    shared.error(&error.context(tr!("d1.token_not_saved")));
+                }
+            }
+            Some(Err(error)) => self.error = Some(crate::db::message(&error)),
+            None => {}
+        }
+        if let Some(Err(error)) = Job::poll(&mut self.forgetting) {
+            shared.error(&error);
+        }
+
+        ui.text(tr!("d1.hint")).w_fill().text_sm().muted();
+        let first = !std::mem::replace(&mut self.opened, true);
+        let saved = self.saved_account.is_some();
+        ui.column().w_fill().gap(4).children(|ui| {
+            ui.text(tr!("d1.account")).text_sm();
+            let input = ui
+                .text_input(&mut self.account)
+                .aria_label(tr!("d1.account"))
+                .response();
+            if first && !saved {
+                ui.focus_on_open(&input);
+            }
+            if input.changed() {
+                // The list belongs to what was typed before.
+                self.connection = None;
+                self.error = None;
+            }
+            input.submitted()
+        });
+        let submitted = ui.column().w_fill().gap(4).children(|ui| {
+            ui.text(tr!("d1.token")).text_sm();
+            let placeholder = if saved {
+                tr!("d1.token_saved")
+            } else {
+                String::new()
+            };
+            let input = ui
+                .text_input(&mut self.token)
+                .password()
+                .revealable()
+                .placeholder(placeholder)
+                .aria_label(tr!("d1.token"))
+                .response();
+            if first && saved {
+                ui.focus_on_open(&input);
+            }
+            if input.changed() {
+                self.connection = None;
+                self.error = None;
+            }
+            input.submitted()
+        });
+        if saved {
+            let forget = ui.button(tr!("d1.forget")).ghost().small();
+            if forget.disabled(self.connecting.is_some()).clicked() {
+                self.forget(shared);
+            }
+        }
+        if let Some(error) = &self.error {
+            ui.alert(error).danger();
+        }
+        if let Some(chosen) = self.show_databases(ui) {
+            return Some(Outcome::Connect(chosen));
+        }
+        let connecting = self.connecting.is_some();
+        match footer(ui, &tr!("d1.show_databases"), false, connecting) {
+            Some(false) => return Some(Outcome::Cancelled),
+            Some(true) => self.connect(shared),
+            None if submitted => self.connect(shared),
+            None => {}
+        }
+        None
+    }
+
+    fn show_databases(&self, ui: &mut Ui<'_>) -> Option<Remote> {
+        let connection = self.connection.as_ref()?;
+        ui.text(match connection.databases.is_empty() {
+            true => tr!("d1.empty"),
+            false => tr!("d1.choose"),
+        })
+        .text_sm()
+        .muted();
+        let mut chosen = None;
+        let height = (connection.databases.len() as f32 * 34.).min(260.);
+        ui.scroll().w_fill().h(height).children(|ui| {
+            for database in &connection.databases {
+                ui.key(&database.uuid, |ui| {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        let button = ui.button(&database.name).ghost().icon(IconName::Database);
+                        if button.clicked() {
+                            chosen = Some(database);
+                        }
+                        ui.spacer();
+                        if let Some(size) = database.file_size {
+                            ui.text(format_bytes(size as u64)).text_sm().muted();
+                        }
+                    });
+                });
+            }
+        });
+        let database = chosen?;
+        Some(Remote {
             address: Address {
                 account: connection.account.clone(),
                 id: database.uuid.clone(),
                 name: database.name.clone(),
             },
             token: connection.token.clone(),
-        };
-        let chosen = self.chosen.clone();
-        window.close_dialog(cx);
-        window.defer(cx, move |window, cx| chosen(remote, window, cx));
-    }
-
-    /// Removes the token and every trace of the account from the settings.
-    fn forget(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(account) = self.saved_account.take() else {
-            return;
-        };
-        self.connection = None;
-        Settings::update(cx, |settings| settings.forget_d1_account(&account));
-        self.account
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        self.token.update(cx, |input, cx| {
-            input.set_value("", window, cx);
-            input.set_placeholder("", window, cx);
-        });
-        cx.notify();
-        cx.spawn_in(window, async move |_, cx| {
-            let result = cx
-                .background_spawn(async move { secrets::delete(&account) })
-                .await;
-            if let Err(error) = result {
-                _ = cx.update(|window, cx| notify_error(&error, window, cx));
-            }
         })
-        .detach();
-    }
-
-    fn render_databases(
-        &self,
-        connection: &Connection,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        v_flex()
-            .gap_1()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(match connection.databases.is_empty() {
-                        true => tr!("d1.empty"),
-                        false => tr!("d1.choose"),
-                    }),
-            )
-            .child(
-                v_flex()
-                    .id("d1-databases")
-                    .max_h(px(260.))
-                    .overflow_y_scroll()
-                    .children(
-                        connection
-                            .databases
-                            .iter()
-                            .enumerate()
-                            .map(|(ix, database)| {
-                                let size = database.file_size.map(|size| format_bytes(size as u64));
-                                Button::new(SharedString::from(format!("d1-{}", database.name)))
-                                    .ghost()
-                                    .small()
-                                    .w_full()
-                                    .justify_start()
-                                    .icon(gpui_kit::assets::IconName::Database)
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .gap_2()
-                                            // Buttons cut off letters like "g".
-                                            .line_height(relative(1.5))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .truncate()
-                                                    .child(database.name.clone()),
-                                            )
-                                            .child(div().text_color(muted).children(size)),
-                                    )
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.choose(ix, window, cx);
-                                    }))
-                            }),
-                    ),
-            )
-    }
-}
-
-impl Render for D1Dialog {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let field = |label: String, input: Input| {
-            v_flex()
-                .gap_1()
-                .child(div().text_sm().child(label.clone()))
-                .child(input.aria_label(label))
-        };
-        v_flex()
-            .gap_3()
-            .child(div().text_sm().text_color(muted).child(tr!("d1.hint")))
-            .child(field(
-                tr!("d1.account"),
-                Input::new(&self.account).id("d1-account"),
-            ))
-            .child(field(
-                tr!("d1.token"),
-                Input::new(&self.token).id("d1-token").mask_toggle(),
-            ))
-            .when(self.saved_account.is_some(), |this| {
-                this.child(
-                    h_flex().child(
-                        Button::new("forget-d1")
-                            .ghost()
-                            .xsmall()
-                            .label(tr!("d1.forget"))
-                            .disabled(self.connecting)
-                            .on_click(cx.listener(|this, _, window, cx| this.forget(window, cx))),
-                    ),
-                )
-            })
-            .when_some(self.error.clone(), |this, error| {
-                this.child(Alert::error("d1-error", error))
-            })
-            .when_some(self.connection.as_ref(), |this, connection| {
-                this.child(self.render_databases(connection, cx))
-            })
     }
 }

@@ -1,41 +1,17 @@
 //! A tab for browsing one table or view: its data, structure and SQL.
 
-use std::rc::Rc;
-
 use anyhow::Result;
-use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window,
-    component::{
-        ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-        WindowExt as _,
-        alert::Alert,
-        button::{Button, ButtonVariant, ButtonVariants as _},
-        h_flex,
-        input::{Editor, EditorState, Input, InputEvent, InputState},
-        menu::DropdownMenu as _,
-        resizable::{h_resizable, resizable_panel},
-        spinner::Spinner,
-        tab::{Tab, TabBar},
-        table::{DataTable, TableEvent, TableSelection, TableState},
-        v_flex,
-    },
-    div,
-    prelude::FluentBuilder as _,
-    px,
-};
+use cpui::{IconName, Ui};
 use rusqlite::types::Value;
 
 use super::{
-    CopyCell, CopyRow, DeleteRow, EditCell, Refresh, TABLE_CONTEXT, ToggleRowPanel,
-    edit_dialog::{EditDialog, Saved, sql_preview},
-    export_with_prompt,
-    grid::{self, Grid},
+    Command, Export, Job, Request, Shared,
+    dialog::{Action, Confirm, Dialog},
+    edit_dialog::EditDialog,
+    grid::{Grid, GridEvent, Menu},
     insert_dialog::InsertDialog,
-    notify_error,
     row_panel::row_panel,
-    with_reader,
+    sql_view, with_reader,
 };
 use crate::db::{
     CancelToken, Database,
@@ -46,12 +22,6 @@ use crate::db::{
     value::{Cell, format_count},
 };
 use crate::i18n::{tr, tr_count};
-
-/// What the workspace needs to know about.
-pub enum TabEvent {
-    /// This tab changed the data or the schema.
-    DataChanged,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -72,7 +42,15 @@ impl Section {
     }
 }
 
+struct Load {
+    job: Option<Job<Result<(TableInfo, Page)>>>,
+    recount: bool,
+    /// A refresh the user did not ask for just now, so it stays out of the way.
+    quiet: bool,
+}
+
 pub struct TableTab {
+    id: u64,
     database: Database,
     name: String,
     /// Loaded with the first page and refreshed on every load.
@@ -82,34 +60,20 @@ pub struct TableTab {
     page: usize,
     keys: Vec<Vec<Value>>,
     total: Option<u64>,
-    counting: bool,
     /// The rows D1 had to scan for this page.
     rows_read: Option<u64>,
-    loading: bool,
-    /// A refresh the user did not ask for just now, so it stays out of the way.
-    refreshing: bool,
-    error: Option<SharedString>,
+    error: Option<String>,
     show_row: bool,
+    panel_width: f32,
 
-    table: Entity<TableState<Grid>>,
-    structure: Entity<TableState<Grid>>,
-    sql: Entity<EditorState>,
-    search: Entity<InputState>,
-    filter: Entity<InputState>,
+    grid: Grid,
+    structure: Grid,
+    search: String,
+    filter: String,
 
     cancel: CancelToken,
-    load_task: Task<()>,
-    count_task: Task<()>,
-    focus_handle: FocusHandle,
-    _subscriptions: Vec<Subscription>,
-}
-
-impl EventEmitter<TabEvent> for TableTab {}
-
-impl Focusable for TableTab {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
+    load: Option<Load>,
+    count: Option<Job<Result<u64>>>,
 }
 
 impl Drop for TableTab {
@@ -119,38 +83,9 @@ impl Drop for TableTab {
 }
 
 impl TableTab {
-    pub fn new(
-        database: Database,
-        name: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let focus_handle = cx.focus_handle();
-        let owner = cx.entity().downgrade();
-        let grid = Grid::new(|| tr!("table.no_rows"))
-            .menu_target(focus_handle.clone())
-            .on_sort(move |column, direction, window, cx| {
-                _ = owner.update(cx, |this, cx| this.sort(column, direction, window, cx));
-            });
-        let table = grid::new_table(grid, window, cx);
-        let structure = grid::new_table(Grid::new(|| tr!("table.no_columns")), window, cx);
-        let sql = cx.new(|cx| EditorState::new(window, cx).language("sql"));
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder(tr!("table.search")));
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder(tr!("table.filter")));
-
-        let subscriptions = vec![
-            cx.subscribe_in(&search, window, Self::on_filter_input),
-            cx.subscribe_in(&filter, window, Self::on_filter_input),
-            cx.subscribe_in(&table, window, |this, _, event, window, cx| match event {
-                TableEvent::DoubleClickedCell(..) => this.edit_cell(window, cx),
-                TableEvent::SelectCell(..)
-                | TableEvent::SelectRow(_)
-                | TableEvent::ClearSelection => cx.notify(),
-                _ => {}
-            }),
-        ];
-
+    pub fn new(id: u64, database: Database, name: String, shared: &Shared) -> Self {
         let mut this = Self {
+            id,
             database,
             name,
             info: None,
@@ -159,24 +94,19 @@ impl TableTab {
             page: 0,
             keys: vec![],
             total: None,
-            counting: false,
             rows_read: None,
-            loading: false,
-            refreshing: false,
             error: None,
             show_row: false,
-            table,
-            structure,
-            sql,
-            search,
-            filter,
+            panel_width: 300.,
+            grid: Grid::default(),
+            structure: Grid::default(),
+            search: String::new(),
+            filter: String::new(),
             cancel: CancelToken::default(),
-            load_task: Task::ready(()),
-            count_task: Task::ready(()),
-            focus_handle,
-            _subscriptions: subscriptions,
+            load: None,
+            count: None,
         };
-        this.refresh(window, cx);
+        this.refresh(shared);
         this
     }
 
@@ -184,151 +114,107 @@ impl TableTab {
         &self.name
     }
 
-    pub fn focus_table(&self, window: &mut Window, cx: &mut App) {
-        self.table.focus_handle(cx).focus(window, cx);
+    pub fn focus_table(&mut self) {
+        self.grid.focus();
     }
 
-    pub fn set_database(
-        &mut self,
-        database: Database,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn set_database(&mut self, database: Database, shared: &Shared) {
         self.database = database;
-        self.refresh(window, cx);
+        self.refresh(shared);
     }
 
-    /// Updates the texts that are not looked up on every render.
-    pub fn language_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for (input, text) in [
-            (&self.search, tr!("table.search")),
-            (&self.filter, tr!("table.filter")),
-        ] {
-            input.update(cx, |input, cx| input.set_placeholder(text, window, cx));
-        }
-        if let Some(info) = self.info.clone() {
-            self.show_structure(&info, window, cx);
-        }
-        cx.notify();
+    /// Updates the texts that are not looked up in every frame.
+    pub fn language_changed(&mut self) {
+        self.show_structure();
     }
 
     fn editable(&self) -> bool {
         !self.database.read_only() && self.info.as_ref().is_some_and(TableInfo::is_editable)
     }
 
-    fn on_filter_input(
-        &mut self,
-        input: &Entity<InputState>,
-        event: &InputEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let submitted = matches!(event, InputEvent::PressEnter { .. });
-        // Clearing a box applies at once, without pressing Enter.
-        let cleared = matches!(event, InputEvent::Change) && input.read(cx).value().is_empty();
-        if !submitted && !cleared {
-            return;
-        }
-        let search = self.search.read(cx).value().to_string();
-        let filter = self.filter.read(cx).value().to_string();
-        if self.browse.search == search && self.browse.filter == filter && !submitted {
-            return;
-        }
-        self.browse.search = search;
-        self.browse.filter = filter;
-        self.page = 0;
-        self.refresh(window, cx);
+    fn is_loading(&self) -> bool {
+        self.load.as_ref().is_some_and(|load| !load.quiet)
     }
 
-    fn sort(
-        &mut self,
-        column: usize,
-        direction: Option<Direction>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let name = self
-            .info
-            .as_ref()
-            .and_then(|info| info.columns.get(column))
-            .map(|column| column.name.clone());
-        self.browse.sort = name.zip(direction);
-        self.page = 0;
-        self.load(false, window, cx);
+    fn sort(&mut self, sort: Option<(usize, Direction)>, shared: &Shared) {
+        let info = self.info.as_ref();
+        self.browse.sort = sort.and_then(|(column, direction)| {
+            Some((info?.columns.get(column)?.name.clone(), direction))
+        });
+        self.go_to(0, shared);
     }
 
-    fn go_to(&mut self, page: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn go_to(&mut self, page: usize, shared: &Shared) {
         self.page = page;
-        self.load(false, window, cx);
+        self.start_loading(false, false, shared);
     }
 
     /// Reloads this page and counts the rows again.
-    pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.load(true, window, cx);
+    pub fn refresh(&mut self, shared: &Shared) {
+        self.start_loading(true, false, shared);
     }
 
-    /// Reloads this page, but only touches the table if something changed. The
-    /// task ends when that is done.
-    pub fn refresh_quietly(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+    /// Reloads this page, but only touches the table if something changed.
+    pub fn refresh_quietly(&mut self, shared: &Shared) {
         // Starting again would cancel work that is slower than the interval.
-        if self.loading || self.refreshing || self.counting {
-            return Task::ready(());
+        if self.load.is_none() && self.count.is_none() {
+            self.start_loading(true, true, shared);
         }
-        self.start_loading(true, true, window, cx)
     }
 
-    fn load(&mut self, recount: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.load_task = self.start_loading(recount, false, window, cx);
+    pub fn is_refreshing(&self) -> bool {
+        self.load.is_some()
     }
 
-    fn start_loading(
-        &mut self,
-        recount: bool,
-        quiet: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Task<()> {
+    fn start_loading(&mut self, recount: bool, quiet: bool, shared: &Shared) {
         // An unfinished count is cancelled too, so it has to run again.
         let recount = recount || self.total.is_none();
         self.cancel.cancel();
         self.cancel = CancelToken::default();
-        self.counting = false;
-        self.loading = !quiet;
-        self.refreshing = quiet;
-        if !quiet {
-            if recount {
-                self.total = None;
-            }
-            self.table.update(cx, |table, _| {
-                table.delegate_mut().set_loading(self.info.is_none());
-            });
-            cx.notify();
+        self.count = None;
+        if !quiet && recount {
+            self.total = None;
         }
-
         let database = self.database.clone();
         let name = self.name.clone();
         let browse = self.browse.clone();
         let page = self.page;
         let cancel = self.cancel.clone();
-        let replaced = cancel.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    with_reader(&database, &cancel, |session| {
-                        let info = TableInfo::load(session, &name)?;
-                        let page = query::load_page(session, &info, &browse, page)?;
-                        Ok((info, page))
-                    })
-                })
-                .await;
-            // A newer load cancelled this one and shows its own result.
-            if replaced.is_cancelled() {
-                return;
+        // Dropping the previous job drops its result as well.
+        let job = shared.run(move || {
+            with_reader(&database, &cancel, |session| {
+                let info = TableInfo::load(session, &name)?;
+                let page = query::load_page(session, &info, &browse, page)?;
+                Ok((info, page))
+            })
+        });
+        self.load = Some(Load {
+            job: Some(job),
+            recount,
+            quiet,
+        });
+    }
+
+    /// Takes over what the background threads have finished.
+    pub fn poll(&mut self, shared: &Shared) {
+        if let Some(load) = &mut self.load {
+            let result = Job::poll(&mut load.job);
+            if load.job.is_none() {
+                let (recount, quiet) = (load.recount, load.quiet);
+                self.load = None;
+                if let Some(result) = result {
+                    self.loaded(result, recount, quiet, shared);
+                }
             }
-            _ = this.update_in(cx, |this, window, cx| {
-                this.loaded(result, recount, quiet, window, cx);
-            });
-        })
+        }
+        if let Some(Ok(total)) = Job::poll(&mut self.count) {
+            self.total = Some(total);
+            // The last row on this page may just have been deleted.
+            let last = last_page(total);
+            if self.page > last {
+                self.go_to(last, shared);
+            }
+        }
     }
 
     fn loaded(
@@ -336,20 +222,12 @@ impl TableTab {
         result: Result<(TableInfo, Page)>,
         recount: bool,
         quiet: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        shared: &Shared,
     ) {
-        self.loading = false;
-        self.refreshing = false;
-        cx.notify();
         let (info, page) = match result {
             Ok(loaded) => loaded,
             Err(error) => {
-                self.error = Some(crate::db::message(&error).into());
-                self.table.update(cx, |table, cx| {
-                    table.delegate_mut().set_loading(false);
-                    cx.notify();
-                });
+                self.error = Some(crate::db::message(&error));
                 return;
             }
         };
@@ -358,54 +236,42 @@ impl TableTab {
         let unchanged = self.error.is_none()
             && self.info.as_ref() == Some(&info)
             && self.keys == page.keys
-            && self.table.read(cx).delegate().rows() == page.rows;
+            && self.grid.rows() == page.rows;
         if quiet && unchanged {
             // Other pages can still have changed.
             if shown == PAGE_SIZE && self.database.remote().is_none() {
-                self.count(window, cx);
+                self.start_counting(shared);
             }
             return;
         }
         self.error = None;
         // After an edit, the user stays on the same row.
-        let same_row = grid::selected_row(self.table.read(cx)).is_some_and(|row| {
+        let same_row = self.grid.selected_row().is_some_and(|row| {
             let key = page.keys.get(row);
             key.is_some() && key == self.keys.get(row)
         });
         self.keys = page.keys;
+        let columns: Vec<_> = info
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect();
         if self.info.as_ref() != Some(&info) {
-            self.show_structure(&info, window, cx);
             self.info = Some(info);
+            self.show_structure();
         }
-        let columns = self.info.iter().flat_map(|info| &info.columns);
-        let columns: Vec<_> = columns.map(|column| column.name.clone().into()).collect();
         let sort = self.browse.sort.as_ref().and_then(|(name, direction)| {
-            let ix = columns
-                .iter()
-                .position(|column: &SharedString| column == name)?;
+            let ix = columns.iter().position(|column| column == name)?;
             Some((ix, *direction))
         });
-        let editable = self.editable();
-        let filtered = self.browse.is_filtered();
-        self.table.update(cx, |table, cx| {
-            let grid = table.delegate_mut();
-            grid.set_loading(false);
-            grid.set_editable(editable);
-            grid.set_sort(sort);
-            grid.set_empty_message(if filtered {
-                || tr!("table.no_match")
-            } else {
-                || tr!("table.no_rows")
-            });
-            grid.set_data(columns, page.rows);
-            table.refresh(cx);
-            if !same_row {
-                table.clear_selection(cx);
-                if !quiet {
-                    table.scroll_to_row(0, cx);
-                }
+        self.grid.set_sort(sort);
+        self.grid.set_data(columns, page.rows);
+        if !same_row {
+            self.grid.clear_selection();
+            if !quiet {
+                self.grid.scroll_to_top();
             }
-        });
+        }
         if !recount {
             return;
         }
@@ -413,7 +279,7 @@ impl TableTab {
             // The last page tells how many rows there are.
             self.total = Some((self.page * PAGE_SIZE + shown) as u64);
         } else if self.database.remote().is_none() {
-            self.count(window, cx);
+            self.start_counting(shared);
         } else {
             // Counting makes D1 read, and bill, the whole table, so there it
             // waits until the user asks.
@@ -421,41 +287,25 @@ impl TableTab {
         }
     }
 
-    fn count(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_counting(&mut self, shared: &Shared) {
         let Some(info) = self.info.clone() else {
             return;
         };
-        self.counting = true;
-        cx.notify();
         let database = self.database.clone();
         let browse = self.browse.clone();
         // The same token: the next load stops this count as well.
         let cancel = self.cancel.clone();
-        self.count_task = cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    with_reader(&database, &cancel, |session| {
-                        query::count_rows(session, &info, &browse)
-                    })
-                })
-                .await;
-            _ = this.update_in(cx, |this, window, cx| {
-                this.counting = false;
-                cx.notify();
-                let Ok(total) = result else {
-                    return;
-                };
-                this.total = Some(total);
-                // The last row on this page may just have been deleted.
-                let last = last_page(total);
-                if this.page > last {
-                    this.go_to(last, window, cx);
-                }
-            });
-        });
+        self.count = Some(shared.run(move || {
+            with_reader(&database, &cancel, |session| {
+                query::count_rows(session, &info, &browse)
+            })
+        }));
     }
 
-    fn show_structure(&mut self, info: &TableInfo, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_structure(&mut self) {
+        let Some(info) = &self.info else {
+            return;
+        };
         let columns = [
             tr!("structure.column"),
             tr!("structure.type"),
@@ -489,137 +339,81 @@ impl TableTab {
                 ]
             })
             .collect();
-        self.structure.update(cx, |table, cx| {
-            table
-                .delegate_mut()
-                .set_data(columns.map(SharedString::from).to_vec(), rows);
-            table.refresh(cx);
-        });
-        self.sql.update(cx, |editor, cx| {
-            editor.set_value(info.sql.clone(), window, cx);
-        });
+        self.structure.set_data(columns.to_vec(), rows);
     }
 
-    /// Called after a change has been saved.
-    fn saved(cx: &Context<Self>) -> Saved {
-        let this: WeakEntity<Self> = cx.entity().downgrade();
-        Rc::new(move |window, cx| {
-            _ = this.update(cx, |this, cx| {
-                this.refresh(window, cx);
-                this.focus_table(window, cx);
-                cx.emit(TabEvent::DataChanged);
-            });
-        })
-    }
-
-    fn edit_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (row, column) = match self.table.read(cx).selection() {
-            TableSelection::Cell(row, column) => (row, column),
-            // Up and down select a row; Enter then moves into its first cell.
-            TableSelection::Row(row) => {
-                self.table
-                    .update(cx, |table, cx| table.set_selected_cell(row, 0, cx));
-                return;
-            }
-            _ => return,
+    pub fn edit_cell(&mut self, shared: &mut Shared) {
+        let Some((row, column)) = self.grid.selected_cell() else {
+            return;
         };
         if !self.editable() {
             // Cells that are cut off can still be read in the row panel.
             self.show_row = true;
-            cx.notify();
             return;
         }
-        let (Some(info), Some(key), Some(cell)) = (
-            self.info.clone(),
-            self.keys.get(row).cloned(),
-            self.table.read(cx).delegate().cell(row, column).cloned(),
-        ) else {
+        let (Some(info), Some(key)) = (&self.info, self.keys.get(row)) else {
             return;
         };
-        let Some(column) = info.columns.get(column).cloned() else {
+        let Some(column_info) = info.columns.get(column) else {
             return;
         };
-        if column.generated {
-            let error = anyhow::anyhow!(tr!("error.generated_column", name = column.name));
-            notify_error(&error, window, cx);
+        if column_info.generated {
+            shared.error(&anyhow::anyhow!(tr!(
+                "error.generated_column",
+                name = column_info.name
+            )));
             return;
         }
-        let saved = Self::saved(cx);
-        EditDialog::open(
+        let dialog = EditDialog::new(
+            self.id,
             self.database.clone(),
-            info,
-            key,
-            column,
-            &cell,
-            saved,
-            window,
-            cx,
+            info.clone(),
+            key.clone(),
+            column_info.clone(),
+            &self.grid.rows()[row][column],
         );
+        let request = Request::Dialog(Box::new(Dialog::Edit(Box::new(dialog))));
+        shared.requests.push(request);
     }
 
-    fn insert_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn insert_row(&self, shared: &mut Shared) {
         if let Some(info) = self.info.as_ref().filter(|_| self.editable()) {
-            let saved = Self::saved(cx);
-            InsertDialog::open(self.database.clone(), info, saved, window, cx);
+            let dialog = InsertDialog::new(self.id, self.database.clone(), info);
+            shared
+                .requests
+                .push(Request::Dialog(Box::new(Dialog::Insert(dialog))));
         }
     }
 
-    fn delete_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn delete_row(&self, shared: &mut Shared) {
         if !self.editable() {
             return;
         }
-        let row = grid::selected_row(self.table.read(cx));
-        let (Some(info), Some(key)) = (
-            self.info.as_ref(),
-            row.and_then(|row| self.keys.get(row)).cloned(),
-        ) else {
+        let row = self.grid.selected_row();
+        let key = row.and_then(|row| self.keys.get(row)).cloned();
+        let (Some(info), Some(key)) = (&self.info, key) else {
             return;
         };
         let Ok(edit) = Edit::delete(info, key) else {
             return;
         };
-        let title = tr!("table.delete_title", table = self.name);
-        let database = self.database.clone();
-        let saved = Self::saved(cx);
-        window.open_alert_dialog(cx, move |alert, _, cx| {
-            let edit = edit.clone();
-            let database = database.clone();
-            let saved = saved.clone();
-            alert
-                .title(title.clone())
-                .description(
-                    v_flex()
-                        .gap_2()
-                        .child(tr!("table.delete_warning"))
-                        .child(sql_preview(edit.preview(), cx)),
-                )
-                .confirm()
-                .cancel_text(tr!("common.cancel"))
-                .ok_text(tr!("table.delete"))
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, window, cx| {
-                    let edit = edit.clone();
-                    let database = database.clone();
-                    let saved = saved.clone();
-                    window
-                        .spawn(cx, async move |cx| {
-                            let result = cx
-                                .background_spawn(
-                                    async move { edit.apply(&mut database.connect()?) },
-                                )
-                                .await;
-                            _ = cx.update(|window, cx| match result {
-                                Ok(()) => saved(window, cx),
-                                Err(error) => notify_error(&error, window, cx),
-                            });
-                        })
-                        .detach();
-                    true
-                })
-        });
+        let confirm = Confirm {
+            title: tr!("table.delete_title", table = self.name),
+            description: tr!("table.delete_warning"),
+            sql: Some(edit.preview()),
+            confirm: tr!("table.delete"),
+            action: Action::Apply {
+                tab: self.id,
+                database: self.database.clone(),
+                edit,
+            },
+        };
+        shared
+            .requests
+            .push(Request::Dialog(Box::new(Dialog::Confirm(confirm))));
     }
 
-    pub fn export(&mut self, format: Format, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn export(&self, format: Format, shared: &mut Shared) {
         let Some(info) = &self.info else {
             return;
         };
@@ -635,181 +429,181 @@ impl TableTab {
             }),
         };
         let database = self.database.clone();
-        export_with_prompt(
-            &self.database,
+        shared.requests.push(Request::Export(Box::new(Export {
             source,
             format,
-            move |export| export(&database.reader()?),
-            window,
-            cx,
-        )
-        .detach();
+            run: Box::new(move |export| export(&database.reader()?)),
+        })));
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let data = self.section == Section::Data;
+    pub fn show(&mut self, ui: &mut Ui<'_>, shared: &mut Shared) {
+        if ui.action(Command::ToggleRowPanel) {
+            self.show_row = !self.show_row;
+        }
+        self.show_toolbar(ui, shared);
+        ui.separator();
+        if let Some(error) = &self.error {
+            ui.column().w_fill().p(8).children(|ui| {
+                ui.alert(error).title(tr!("table.load_failed")).danger();
+            });
+        }
+        match self.section {
+            Section::Data => self.show_data(ui, shared),
+            Section::Structure => self.show_structure_page(ui),
+            Section::Sql => {
+                let mut sql = self.info.as_ref().map_or("", |info| &info.sql).to_string();
+                sql_view(ui, &mut sql);
+            }
+        }
+    }
+
+    fn show_toolbar(&mut self, ui: &mut Ui<'_>, shared: &mut Shared) {
+        let bar = ui.row().w_fill().px(8).py(4).gap(6).items_center();
+        bar.children(|ui| {
+            ui.segmented(&mut self.section).small().children(|tabs| {
+                for section in Section::ALL {
+                    tabs.item(section, section.label());
+                }
+            });
+            if self.section == Section::Data {
+                self.show_filters(ui, shared);
+                self.show_data_buttons(ui, shared);
+            } else {
+                ui.spacer();
+            }
+            if icon_button(ui, IconName::Refresh, tr!("table.refresh")).clicked() {
+                self.refresh(shared);
+            }
+        });
+    }
+
+    fn show_filters(&mut self, ui: &mut Ui<'_>, shared: &Shared) {
+        let search = ui
+            .text_input(&mut self.search)
+            .placeholder(tr!("table.search"))
+            .aria_label(tr!("table.search"))
+            .small()
+            .icon(IconName::Search)
+            .clearable()
+            .w(200)
+            .response();
+        let filter = ui
+            .text_input(&mut self.filter)
+            .placeholder(tr!("table.filter"))
+            .aria_label(tr!("table.filter"))
+            .small()
+            .icon(IconName::Filter)
+            .clearable()
+            .response();
+        let submitted = search.submitted() || filter.submitted();
+        // Clearing a box applies at once, without pressing Enter.
+        let cleared = (search.changed() && self.search.is_empty())
+            || (filter.changed() && self.filter.is_empty());
+        let applied = self.browse.search == self.search && self.browse.filter == self.filter;
+        if submitted || (cleared && !applied) {
+            self.browse.search = self.search.clone();
+            self.browse.filter = self.filter.clone();
+            self.page = 0;
+            self.refresh(shared);
+        }
+    }
+
+    fn show_data_buttons(&mut self, ui: &mut Ui<'_>, shared: &mut Shared) {
         let editable = self.editable();
-        let selected = grid::selected_row(self.table.read(cx)).is_some();
-        let export = cx.entity().downgrade();
-        h_flex()
-            .px_2()
-            .py_1()
-            .gap_2()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(
-                TabBar::new("sections")
-                    .segmented()
-                    .small()
-                    .children(Section::ALL.map(|section| Tab::new().label(section.label())))
-                    .selected_index(
-                        Section::ALL
-                            .iter()
-                            .position(|section| *section == self.section)
-                            .unwrap_or_default(),
-                    )
-                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                        this.section = Section::ALL[*ix];
-                        cx.notify();
-                    })),
-            )
-            .when(data, |this| {
-                this.child(
-                    div().w(px(200.)).min_w(px(100.)).child(
-                        Input::new(&self.search)
-                            .id("search")
-                            .small()
-                            .cleanable(true)
-                            .prefix(Icon::new(IconName::Search).small()),
-                    ),
-                )
-                .child(
-                    div().flex_1().min_w(px(120.)).child(
-                        Input::new(&self.filter)
-                            .id("filter")
-                            .small()
-                            .cleanable(true)
-                            .prefix(Icon::new(gpui_kit::assets::IconName::Funnel).small()),
-                    ),
-                )
-                .child(
-                    Button::new("insert-row")
-                        .ghost()
-                        .small()
-                        .icon(IconName::Plus)
-                        .tooltip(tr!("table.insert_row"))
-                        .disabled(!editable)
-                        .on_click(cx.listener(|this, _, window, cx| this.insert_row(window, cx))),
-                )
-                .child(
-                    Button::new("delete-row")
-                        .ghost()
-                        .small()
-                        .icon(gpui_kit::assets::IconName::Trash)
-                        .tooltip(tr!("table.delete_row"))
-                        .disabled(!editable || !selected)
-                        .on_click(cx.listener(|this, _, window, cx| this.delete_row(window, cx))),
-                )
-                .child(
-                    Button::new("export")
-                        .ghost()
-                        .small()
-                        .icon(gpui_kit::assets::IconName::Download)
-                        .tooltip(tr!("table.export"))
-                        .disabled(self.info.is_none())
-                        .dropdown_menu(move |menu, _, _| {
-                            Format::ALL.into_iter().fold(menu, |menu, format| {
-                                let export = export.clone();
-                                menu.item(
-                                    gpui_kit::component::menu::PopupMenuItem::new(tr!(
-                                        "common.export_to",
-                                        format = format.label()
-                                    ))
-                                    .on_click(
-                                        move |_, window, cx| {
-                                            _ = export.update(cx, |this, cx| {
-                                                this.export(format, window, cx);
-                                            });
-                                        },
-                                    ),
-                                )
-                            })
-                        }),
-                )
-                .child(
-                    Button::new("row-panel-toggle")
-                        .ghost()
-                        .small()
-                        .icon(IconName::PanelRight)
-                        .tooltip(tr!("common.row_panel"))
-                        .selected(self.show_row)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_row = !this.show_row;
-                            cx.notify();
-                        })),
-                )
-            })
-            .when(!data, |this| this.child(div().flex_1()))
-            .child(
-                Button::new("refresh")
-                    .ghost()
-                    .small()
-                    .icon(IconName::RefreshCw)
-                    .tooltip_with_action(tr!("table.refresh"), &Refresh, None)
-                    .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
-            )
+        let selected = self.grid.selected_row().is_some();
+        let insert = icon_button(ui, IconName::Plus, tr!("table.insert_row"));
+        if insert.disabled(!editable).clicked() {
+            self.insert_row(shared);
+        }
+        let delete = icon_button(ui, IconName::Trash, tr!("table.delete_row"));
+        if delete.disabled(!editable || !selected).clicked() {
+            self.delete_row(shared);
+        }
+        let export = icon_button(ui, IconName::Download, tr!("table.export"));
+        let export = export.disabled(self.info.is_none()).response();
+        if let Some(format) = export_menu(ui, &export) {
+            self.export(format, shared);
+        }
+        if icon_button(ui, IconName::PanelRight, tr!("common.row_panel")).clicked() {
+            self.show_row = !self.show_row;
+        }
     }
 
-    fn render_pager(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let shown = self.table.read(cx).delegate().rows().len();
+    fn show_data(&mut self, ui: &mut Ui<'_>, shared: &mut Shared) {
+        let menu = if self.editable() {
+            Menu::Edit
+        } else {
+            Menu::Read
+        };
+        let empty = if self.browse.is_filtered() {
+            tr!("table.no_match")
+        } else {
+            tr!("table.no_rows")
+        };
+        let waiting = self.info.is_none() && self.is_loading();
+        let event = ui.column().fill().children(|ui| {
+            if waiting {
+                ui.column().fill().center().children(|ui| {
+                    ui.spinner();
+                });
+                return None;
+            }
+            if !self.show_row {
+                return self.grid.show(ui, true, menu, &empty);
+            }
+            let mut event = None;
+            let split = ui.resizable(&mut self.panel_width).size_second();
+            let split = split.min(200).max(700).first(|ui| {
+                event = self.grid.show(ui, true, menu, &empty);
+            });
+            split.second(|ui| row_panel(ui, &self.grid));
+            event
+        });
+        ui.separator();
+        self.show_pager(ui, shared);
+        match event {
+            Some(GridEvent::Sort(sort)) => self.sort(sort, shared),
+            Some(GridEvent::Activate) => self.edit_cell(shared),
+            Some(GridEvent::Delete) => self.delete_row(shared),
+            Some(GridEvent::ToggleRowPanel) => self.show_row = !self.show_row,
+            None => {}
+        }
+    }
+
+    fn show_pager(&mut self, ui: &mut Ui<'_>, shared: &Shared) {
+        let shown = self.grid.rows().len();
         let last = self.total.map(last_page);
         let has_next = match last {
             Some(last) => self.page < last,
             None => shown == PAGE_SIZE,
         };
-        h_flex()
-            .px_2()
-            .py_1()
-            .gap_1()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .text_sm()
-            .text_color(cx.theme().muted_foreground)
-            .child(div().id("page-range").child(page_label(
-                self.page,
-                shown,
-                self.total,
-                self.counting,
-            )))
-            .when(
-                self.total.is_none() && !self.counting && !self.loading,
-                |this| {
-                    this.child(
-                        Button::new("count-rows")
-                            .ghost()
-                            .xsmall()
-                            .label(tr!("table.count"))
-                            .on_click(cx.listener(|this, _, window, cx| this.count(window, cx))),
-                    )
-                },
-            )
-            .when_some(self.rows_read, |this, rows| {
-                this.child(format!("· {}", tr_count!("count.read", rows)))
-            })
-            .when(self.loading, |this| this.child(Spinner::new().small()))
-            .child(div().flex_1())
-            .child(
-                Button::new("previous-page")
-                    .ghost()
-                    .small()
-                    .icon(IconName::ChevronLeft)
-                    .tooltip(tr!("table.previous_page"))
-                    .disabled(self.page == 0)
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.go_to(this.page - 1, window, cx)),
-                    ),
-            )
-            .child(match last {
+        let bar = ui.row().w_fill().px(8).py(4).gap(4).items_center();
+        bar.children(|ui| {
+            let counting = self.count.is_some();
+            ui.text(page_label(self.page, shown, self.total, counting))
+                .text_sm()
+                .muted();
+            if self.total.is_none()
+                && !counting
+                && !self.is_loading()
+                && ui.button(tr!("table.count")).ghost().small().clicked()
+            {
+                self.start_counting(shared);
+            }
+            if let Some(rows) = self.rows_read {
+                ui.text(format_args!("· {}", tr_count!("count.read", rows)))
+                    .text_sm()
+                    .muted();
+            }
+            if self.is_loading() {
+                ui.spinner().size(14);
+            }
+            ui.spacer();
+            let previous = icon_button(ui, IconName::ChevronLeft, tr!("table.previous_page"));
+            if previous.disabled(self.page == 0).clicked() {
+                self.go_to(self.page - 1, shared);
+            }
+            ui.text(match last {
                 Some(last) => format!(
                     "{} / {}",
                     format_count(self.page as u64 + 1),
@@ -817,70 +611,23 @@ impl TableTab {
                 ),
                 None => format_count(self.page as u64 + 1),
             })
-            .child(
-                Button::new("next-page")
-                    .ghost()
-                    .small()
-                    .icon(IconName::ChevronRight)
-                    .tooltip(tr!("table.next_page"))
-                    .disabled(!has_next)
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.go_to(this.page + 1, window, cx)),
-                    ),
-            )
+            .text_sm()
+            .muted();
+            let next = icon_button(ui, IconName::ChevronRight, tr!("table.next_page"));
+            if next.disabled(!has_next).clicked() {
+                self.go_to(self.page + 1, shared);
+            }
+        });
     }
 
-    fn render_data(&self, cx: &mut Context<Self>) -> AnyElement {
-        let table = DataTable::new(&self.table)
-            .small()
-            .stripe(true)
-            .bordered(false)
-            .accessibility_label(self.name.clone());
-        v_flex()
-            .size_full()
-            .child(
-                div().flex_1().min_h_0().child(
-                    h_resizable("table-and-row")
-                        .child(resizable_panel().child(table))
-                        .child(
-                            resizable_panel()
-                                .size(px(300.))
-                                .size_range(px(200.)..px(700.))
-                                .visible(self.show_row)
-                                .child({
-                                    let table = self.table.read(cx);
-                                    row_panel(table.delegate(), grid::selected_row(table), cx)
-                                }),
-                        ),
-                ),
-            )
-            .child(self.render_pager(cx))
-            .into_any_element()
-    }
-
-    fn render_structure(&self, cx: &mut Context<Self>) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
-        let mono = cx.theme().mono_font_family.clone();
-        let list = |title: String, empty: String, lines: Vec<String>| {
-            v_flex()
-                .gap_1()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .child(title),
-                )
-                .when(lines.is_empty(), |this| {
-                    this.child(div().text_sm().text_color(muted).child(empty))
-                })
-                .children(
-                    lines
-                        .into_iter()
-                        .map(|line| div().text_sm().font_family(mono.clone()).child(line)),
-                )
-        };
+    fn show_structure_page(&mut self, ui: &mut Ui<'_>) {
+        ui.column().fill().children(|ui| {
+            self.structure
+                .show(ui, false, Menu::None, &tr!("table.no_columns"));
+        });
+        ui.separator();
         let info = self.info.as_ref();
-        let indexes = info
+        let indexes: Vec<_> = info
             .iter()
             .flat_map(|info| &info.indexes)
             .map(|index| {
@@ -892,7 +639,7 @@ impl TableTab {
                 )
             })
             .collect();
-        let foreign_keys = info
+        let foreign_keys: Vec<_> = info
             .iter()
             .flat_map(|info| &info.foreign_keys)
             .map(|key| {
@@ -910,39 +657,58 @@ impl TableTab {
                 )
             })
             .collect();
-        v_flex()
-            .size_full()
-            .child(
-                div().flex_1().min_h_0().child(
-                    DataTable::new(&self.structure)
-                        .small()
-                        .stripe(true)
-                        .bordered(false)
-                        .accessibility_label(tr!("structure.label")),
+        ui.scroll().w_fill().h(200).p(12).gap(16).children(|ui| {
+            for (title, empty, lines) in [
+                (
+                    tr!("structure.indexes"),
+                    tr!("structure.no_indexes"),
+                    indexes,
                 ),
-            )
-            .child(
-                v_flex()
-                    .id("structure-details")
-                    .max_h(px(260.))
-                    .overflow_y_scroll()
-                    .p_3()
-                    .gap_4()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .child(list(
-                        tr!("structure.indexes"),
-                        tr!("structure.no_indexes"),
-                        indexes,
-                    ))
-                    .child(list(
-                        tr!("structure.relations"),
-                        tr!("structure.no_relations"),
-                        foreign_keys,
-                    )),
-            )
-            .into_any_element()
+                (
+                    tr!("structure.relations"),
+                    tr!("structure.no_relations"),
+                    foreign_keys,
+                ),
+            ] {
+                ui.column().w_fill().gap(4).children(|ui| {
+                    ui.text(title).text_sm().font_semibold();
+                    if lines.is_empty() {
+                        ui.text(empty).text_sm().muted();
+                    }
+                    for line in &lines {
+                        ui.text(line).w_fill().text_sm().mono().selectable();
+                    }
+                });
+            }
+        });
     }
+}
+
+/// A small button that only shows an icon. Its name is in the tooltip.
+pub fn icon_button<'u, 'a>(
+    ui: &'u mut Ui<'a>,
+    icon: IconName,
+    name: String,
+) -> cpui::Element<'u, 'a, cpui::Button> {
+    ui.button(&name)
+        .icon(icon)
+        .icon_only()
+        .ghost()
+        .small()
+        .tooltip(name)
+}
+
+pub fn export_menu(ui: &mut Ui<'_>, trigger: &cpui::Response) -> Option<Format> {
+    let mut chosen = None;
+    ui.dropdown_menu(trigger).children(|ui| {
+        for format in Format::ALL {
+            let label = tr!("common.export_to", format = format.label());
+            if ui.menu_item(label).clicked() {
+                chosen = Some(format);
+            }
+        }
+    });
+    chosen
 }
 
 fn last_page(total: u64) -> usize {
@@ -970,62 +736,28 @@ fn page_label(page: usize, shown: usize, total: Option<u64>, counting: bool) -> 
     }
 }
 
-impl Render for TableTab {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = match self.section {
-            Section::Data => self.render_data(cx),
-            Section::Structure => self.render_structure(cx),
-            Section::Sql => Editor::new(&self.sql)
-                .readonly(true)
-                .bordered(false)
-                .h(gpui_kit::relative(1.))
-                .aria_label(tr!("common.object_sql"))
-                .into_any_element(),
-        };
-        v_flex()
-            .size_full()
-            .key_context(TABLE_CONTEXT)
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|this, _: &CopyCell, _, cx| grid::copy_cell(&this.table, cx)))
-            .on_action(cx.listener(|this, _: &CopyRow, _, cx| grid::copy_row(&this.table, cx)))
-            .on_action(cx.listener(|this, _: &EditCell, window, cx| this.edit_cell(window, cx)))
-            .on_action(cx.listener(|this, _: &DeleteRow, window, cx| this.delete_row(window, cx)))
-            .on_action(cx.listener(|this, _: &Refresh, window, cx| this.refresh(window, cx)))
-            .on_action(cx.listener(|this, _: &ToggleRowPanel, _, cx| {
-                this.show_row = !this.show_row;
-                cx.notify();
-            }))
-            .child(self.render_toolbar(cx))
-            .when_some(self.error.clone(), |this, error| {
-                this.child(
-                    div()
-                        .p_2()
-                        .child(Alert::error("table-error", error).title(tr!("table.load_failed"))),
-                )
-            })
-            .child(div().flex_1().min_h_0().child(content))
-    }
-}
-
 #[cfg(test)]
 impl TableTab {
-    pub fn structure(&self) -> &Entity<TableState<Grid>> {
+    pub fn grid(&mut self) -> &mut Grid {
+        &mut self.grid
+    }
+
+    pub fn structure(&self) -> &Grid {
         &self.structure
     }
 
-    pub fn table(&self) -> &Entity<TableState<Grid>> {
-        &self.table
+    pub fn is_busy(&self) -> bool {
+        self.load.is_some() || self.count.is_some()
     }
 
     pub fn total(&self) -> Option<u64> {
         self.total
     }
 
-    pub fn error(&self) -> Option<&SharedString> {
-        self.error.as_ref()
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

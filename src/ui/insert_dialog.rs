@@ -1,25 +1,13 @@
 //! The dialog that adds one row.
 
-use gpui_kit::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window,
-    component::{
-        ActiveTheme as _, WindowExt as _,
-        alert::Alert,
-        button::{Button, ButtonVariants as _},
-        dialog::DialogFooter,
-        h_flex,
-        input::{Input, InputEvent, InputState},
-        v_flex,
-    },
-    div,
-    prelude::FluentBuilder as _,
-    px,
-};
+use anyhow::Result;
+use cpui::Ui;
 use rusqlite::types::Value;
 
-use super::edit_dialog::{Saved, sql_preview};
+use super::{
+    Job, Shared,
+    dialog::{Outcome, footer, sql_preview},
+};
 use crate::db::{
     Database,
     edit::{Edit, InputKind},
@@ -27,115 +15,61 @@ use crate::db::{
 };
 use crate::i18n::tr;
 
+struct Field {
+    column: ColumnInfo,
+    placeholder: String,
+    text: String,
+}
+
 pub struct InsertDialog {
+    tab: u64,
     database: Database,
     table: String,
-    fields: Vec<(ColumnInfo, Entity<InputState>)>,
-    error: Option<SharedString>,
-    saving: bool,
-    saved: Saved,
-    _subscriptions: Vec<Subscription>,
+    fields: Vec<Field>,
+    error: Option<String>,
+    saving: Option<Job<Result<()>>>,
+    opened: bool,
 }
 
 impl InsertDialog {
-    pub fn open(
-        database: Database,
-        table: &TableInfo,
-        saved: Saved,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let title = tr!("insert.title", table = table.name);
-        let view = cx.new(|cx| {
-            let fields: Vec<_> = table
-                .columns
-                .iter()
-                .filter(|column| !column.generated)
-                .map(|column| {
-                    let input = cx.new(|cx| {
-                        InputState::new(window, cx).placeholder(placeholder(column, table))
-                    });
-                    (column.clone(), input)
-                })
-                .collect();
-            let subscriptions = fields
-                .iter()
-                .map(|(_, input)| {
-                    cx.subscribe(input, |this: &mut Self, _, event, cx| {
-                        if matches!(event, InputEvent::Change) {
-                            this.error = None;
-                            cx.notify();
-                        }
-                    })
-                })
-                .collect();
-            Self {
-                database,
-                table: table.name.clone(),
-                fields,
-                error: None,
-                saving: false,
-                saved,
-                _subscriptions: subscriptions,
-            }
-        });
-        let first = view.read(cx).fields.first().map(|(_, input)| input.clone());
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let saving = view.read(cx).saving;
-            dialog
-                .title(title.clone())
-                .w(px(560.))
-                .child(view.clone())
-                // Enter saves; the dialog only closes once that has succeeded.
-                .on_ok({
-                    let view = view.clone();
-                    move |_, window, cx| {
-                        view.update(cx, |view, cx| view.save(window, cx));
-                        false
-                    }
-                })
-                .footer(
-                    DialogFooter::new()
-                        .child(
-                            Button::new("cancel-insert")
-                                .outline()
-                                .label(tr!("common.cancel"))
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("save-insert")
-                                .primary()
-                                .label(tr!("insert.save"))
-                                .loading(saving)
-                                .on_click({
-                                    let view = view.clone();
-                                    move |_, window, cx| {
-                                        view.update(cx, |view, cx| view.save(window, cx));
-                                    }
-                                }),
-                        ),
-                )
-        });
-        if let Some(input) = first {
-            input.update(cx, |input, cx| input.focus(window, cx));
+    pub fn new(tab: u64, database: Database, table: &TableInfo) -> Self {
+        let fields = table
+            .columns
+            .iter()
+            .filter(|column| !column.generated)
+            .map(|column| Field {
+                column: column.clone(),
+                placeholder: placeholder(column, table),
+                text: String::new(),
+            })
+            .collect();
+        Self {
+            tab,
+            database,
+            table: table.name.clone(),
+            fields,
+            error: None,
+            saving: None,
+            opened: false,
         }
     }
 
-    fn edit(&self, cx: &App) -> Edit {
+    pub fn title(&self) -> String {
+        tr!("insert.title", table = self.table)
+    }
+
+    fn edit(&self) -> Edit {
         let values = self
             .fields
             .iter()
-            .filter_map(|(column, input)| {
-                let text = input.read(cx).value();
-                if text.is_empty() {
-                    return None;
-                }
+            .filter(|field| !field.text.is_empty())
+            .map(|Field { column, text, .. }| {
                 // Numbers are written as numbers; for anything else, SQLite decides
                 // whether it fits the column.
                 let value = InputKind::for_column(column)
-                    .parse(&text)
-                    .unwrap_or_else(|_| Value::Text(text.to_string()));
-                Some((column.name.clone(), value))
+                    .parse(text)
+                    .unwrap_or_else(|_| Value::Text(text.clone()));
+                (column.name.clone(), value)
             })
             .collect();
         Edit::Insert {
@@ -144,32 +78,63 @@ impl InsertDialog {
         }
     }
 
-    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving {
-            return;
+    fn save(&mut self, shared: &Shared) {
+        if self.saving.is_none() {
+            let edit = self.edit();
+            let database = self.database.clone();
+            self.saving = Some(shared.run(move || edit.apply(&mut database.connect()?)));
         }
-        self.saving = true;
-        cx.notify();
-        let edit = self.edit(cx);
-        let database = self.database.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { edit.apply(&mut database.connect()?) })
-                .await;
-            _ = this.update_in(cx, |this, window, cx| {
-                this.saving = false;
-                match result {
-                    Ok(()) => {
-                        window.close_dialog(cx);
-                        let saved = this.saved.clone();
-                        window.defer(cx, move |window, cx| saved(window, cx));
-                    }
-                    Err(error) => this.error = Some(crate::db::message(&error).into()),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+    }
+
+    pub fn show(&mut self, ui: &mut Ui<'_>, shared: &Shared) -> Option<Outcome> {
+        match Job::poll(&mut self.saving) {
+            Some(Ok(())) => return Some(Outcome::Saved(self.tab)),
+            Some(Err(error)) => self.error = Some(crate::db::message(&error)),
+            None => {}
+        }
+        let first = !std::mem::replace(&mut self.opened, true);
+        let mut submitted = false;
+        let height = (self.fields.len() as f32 * 40.).min(360.);
+        ui.scroll().w_fill().h(height).gap(8).children(|ui| {
+            for (ix, field) in self.fields.iter_mut().enumerate() {
+                ui.key(ix, |ui| {
+                    ui.row().w_fill().gap(12).items_center().children(|ui| {
+                        ui.column().w(160).children(|ui| {
+                            ui.text(&field.column.name).text_sm().truncate();
+                            ui.text(&field.column.declared_type)
+                                .text_size(12)
+                                .muted()
+                                .truncate();
+                        });
+                        let input = ui
+                            .text_input(&mut field.text)
+                            .placeholder(&field.placeholder)
+                            .aria_label(&field.column.name)
+                            .response();
+                        if first && ix == 0 {
+                            ui.focus_on_open(&input);
+                        }
+                        if input.changed() {
+                            self.error = None;
+                        }
+                        submitted |= input.submitted();
+                    });
+                });
+            }
+        });
+        sql_preview(ui, &self.edit().preview());
+        if let Some(error) = &self.error {
+            ui.alert(error).danger();
+        }
+        match footer(ui, &tr!("insert.save"), false, self.saving.is_some()) {
+            Some(true) => submitted = true,
+            Some(false) => return Some(Outcome::Cancelled),
+            None => {}
+        }
+        if submitted {
+            self.save(shared);
+        }
+        None
     }
 }
 
@@ -191,47 +156,5 @@ fn placeholder(column: &ColumnInfo, table: &TableInfo) -> String {
         tr!("insert.required")
     } else {
         "NULL".into()
-    }
-}
-
-impl Render for InsertDialog {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        v_flex()
-            .gap_3()
-            .child(
-                v_flex()
-                    .id("insert-fields")
-                    .max_h(px(360.))
-                    .overflow_y_scroll()
-                    .gap_2()
-                    .children(self.fields.iter().map(|(column, input)| {
-                        h_flex()
-                            .gap_3()
-                            .child(
-                                v_flex()
-                                    .w(px(160.))
-                                    .flex_shrink_0()
-                                    .text_sm()
-                                    .child(div().truncate().child(column.name.clone()))
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child(column.declared_type.clone()),
-                                    ),
-                            )
-                            .child(
-                                Input::new(input)
-                                    .id(SharedString::from(format!("insert-{}", column.name)))
-                                    .aria_label(column.name.clone()),
-                            )
-                    })),
-            )
-            .child(sql_preview(self.edit(cx).preview(), cx))
-            .when_some(self.error.clone(), |this, error| {
-                this.child(Alert::error("insert-error", error))
-            })
     }
 }

@@ -4,8 +4,7 @@
 
 A fast, native viewer and editor for **SQLite** files and **Cloudflare D1**
 databases, on Windows, macOS and Linux. Litable is written in Rust with
-[GPUI](https://gpui.rs) and [gpui-kit](https://github.com/longbridge/gpui-kit), so
-there is no browser engine inside. SQLite itself is built in, and nothing else
+[CPUI](https://cpui.io), so there is no browser engine inside. SQLite itself is built in, and nothing else
 needs to be installed.
 
 ![Litable showing a table of products](docs/screenshot.png)
@@ -45,8 +44,6 @@ The packages are not signed with a paid certificate yet, so Windows SmartScreen
 and macOS Gatekeeper show a warning the first time. On macOS, allow the app under
 **System Settings → Privacy & Security**. `SHA256SUMS` lists the checksum of
 every file.
-
-Linux needs a working Vulkan driver.
 
 ## Use
 
@@ -121,7 +118,7 @@ Install [Rust](https://rustup.rs); the right version is picked up from
 `rust-toolchain.toml`. Then install the tools for your system:
 
 - **Windows**: Visual Studio Build Tools with the C++ workload and a Windows SDK.
-- **macOS**: Xcode, including its Metal toolchain.
+- **macOS**: the Xcode command line tools.
 - **Debian and Ubuntu**: run `scripts/install-linux-libraries.sh`.
 
 ```sh

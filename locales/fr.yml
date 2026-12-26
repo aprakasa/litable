@@ -39,6 +39,7 @@ error.generated_column: "La colonne « %{name} » est générée, elle n’est d
 error.run_before_export: "Exécutez à nouveau cette requête avant d’exporter"
 error.busy_open: "Une requête est en cours ou une transaction est ouverte. Terminez-la avant d’ouvrir une autre base de données"
 error.busy_mode: "Une requête est en cours ou une transaction est ouverte. Terminez-la avant de changer de mode"
+error.file_dialog: "Le système n’a pas pu afficher la boîte de dialogue des fichiers"
 
 # Automatic refresh
 refresh.automatically: "Actualiser automatiquement"
@@ -140,7 +141,6 @@ table.delete_warning: "Les lignes supprimées ne peuvent pas être récupérées
 table.delete: "Supprimer"
 
 # Table structure
-structure.label: "Structure des colonnes"
 structure.column: "Colonne"
 structure.type: "Type"
 structure.required: "Obligatoire"
@@ -178,7 +178,6 @@ query.truncated: "%{count} premières lignes (exportez pour toutes les obtenir)"
 
 # Workspace
 workspace.open: "Ouvrir une base de données…"
-workspace.open_button: "Ouvrir"
 workspace.create: "Nouvelle base de données…"
 workspace.recent: "Récentes"
 workspace.new_query: "Nouvelle requête"
@@ -192,7 +191,7 @@ workspace.light_theme: "Thème clair"
 workspace.dark_theme: "Thème sombre"
 workspace.welcome: "Ouvrez une base de données SQLite ou D1"
 workspace.welcome_hint: "Déposez ici un fichier .db, .sqlite ou .sqlite3, ou choisissez-en un sur votre ordinateur. Pour D1, connectez-vous à Cloudflare."
-workspace.close_tab: "Fermer l’onglet"
+workspace.tabs: "Onglets ouverts"
 workspace.pick_table: "Choisissez une table à gauche ou écrivez votre propre requête"
 workspace.close_title: "Fermer « %{name} » ?"
 workspace.close_busy: "Les requêtes en cours seront arrêtées et les modifications d’une transaction non validée seront annulées."

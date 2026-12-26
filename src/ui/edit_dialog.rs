@@ -1,28 +1,14 @@
 //! The dialog that edits one cell. The SQL is always visible before it runs.
 
-use std::rc::Rc;
-
 use anyhow::Result;
-use gpui_kit::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
-    component::{
-        ActiveTheme as _, WindowExt as _,
-        alert::Alert,
-        button::{Button, ButtonVariants as _},
-        dialog::DialogFooter,
-        h_flex,
-        input::{self, InputEvent, Textarea, TextareaState},
-        radio::RadioGroup,
-        v_flex,
-    },
-    div,
-    prelude::FluentBuilder as _,
-    px,
-};
+use cpui::Ui;
 use rusqlite::types::Value;
 
-use super::SECONDARY_ENTER;
+use super::{
+    Job, SECONDARY_ENTER, Shared,
+    dialog::{Outcome, footer, sql_preview},
+    take_submit,
+};
 use crate::db::{
     Database,
     edit::{Edit, InputKind},
@@ -31,35 +17,29 @@ use crate::db::{
 };
 use crate::i18n::tr;
 
-pub type Saved = Rc<dyn Fn(&mut Window, &mut App)>;
-
 pub struct EditDialog {
+    tab: u64,
     database: Database,
     table: TableInfo,
     key_values: Vec<Value>,
     column: ColumnInfo,
     kind: InputKind,
     replaces_blob: bool,
-    input: Entity<TextareaState>,
-    error: Option<SharedString>,
-    saving: bool,
-    saved: Saved,
-    _subscription: Subscription,
+    text: String,
+    error: Option<String>,
+    saving: Option<Job<Result<()>>>,
+    opened: bool,
 }
 
 impl EditDialog {
-    #[allow(clippy::too_many_arguments)]
-    pub fn open(
+    pub fn new(
+        tab: u64,
         database: Database,
         table: TableInfo,
         key_values: Vec<Value>,
         column: ColumnInfo,
         cell: &Cell,
-        saved: Saved,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let title = tr!("edit.title", table = table.name, column = column.name);
+    ) -> Self {
         let kind = match cell {
             Cell::Integer(_) => InputKind::Integer,
             Cell::Real(_) => InputKind::Real,
@@ -70,75 +50,31 @@ impl EditDialog {
             Cell::Null | Cell::Blob { .. } => String::new(),
             cell => cell.full(),
         };
-        let view = cx.new(|cx| {
-            let input = cx.new(|cx| TextareaState::new(window, cx).rows(6).default_value(text));
-            let subscription = cx.subscribe(&input, |this: &mut Self, _, event, cx| {
-                if matches!(event, InputEvent::Change) {
-                    // Typing means the user wants a value, not NULL.
-                    if this.kind == InputKind::Null {
-                        this.kind = InputKind::for_column(&this.column);
-                    }
-                    this.error = None;
-                    cx.notify();
-                }
-            });
-            Self {
-                database,
-                table,
-                key_values,
-                column,
-                kind,
-                replaces_blob: matches!(cell, Cell::Blob { .. }),
-                input,
-                error: None,
-                saving: false,
-                saved,
-                _subscription: subscription,
-            }
-        });
-        let input = view.read(cx).input.clone();
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let saving = view.read(cx).saving;
-            dialog
-                .title(title.clone())
-                .w(px(560.))
-                .child(view.clone())
-                // The dialog only closes once saving has succeeded.
-                .on_ok({
-                    let view = view.clone();
-                    move |_, window, cx| {
-                        view.update(cx, |view, cx| view.save(window, cx));
-                        false
-                    }
-                })
-                .footer(
-                    DialogFooter::new()
-                        .child(
-                            Button::new("cancel-edit")
-                                .outline()
-                                .label(tr!("common.cancel"))
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("save-edit")
-                                .primary()
-                                .label(tr!("edit.save"))
-                                .tooltip(SECONDARY_ENTER)
-                                .loading(saving)
-                                .on_click({
-                                    let view = view.clone();
-                                    move |_, window, cx| {
-                                        view.update(cx, |view, cx| view.save(window, cx));
-                                    }
-                                }),
-                        ),
-                )
-        });
-        input.update(cx, |input, cx| input.focus(window, cx));
+        Self {
+            tab,
+            database,
+            table,
+            key_values,
+            column,
+            kind,
+            replaces_blob: matches!(cell, Cell::Blob { .. }),
+            text,
+            error: None,
+            saving: None,
+            opened: false,
+        }
     }
 
-    fn edit(&self, cx: &App) -> Result<Edit> {
-        let value = self.kind.parse(&self.input.read(cx).value())?;
+    pub fn title(&self) -> String {
+        tr!(
+            "edit.title",
+            table = self.table.name,
+            column = self.column.name
+        )
+    }
+
+    fn edit(&self) -> Result<Edit> {
+        let value = self.kind.parse(&self.text)?;
         Edit::update(
             &self.table,
             self.key_values.clone(),
@@ -147,115 +83,82 @@ impl EditDialog {
         )
     }
 
-    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving {
+    fn save(&mut self, shared: &Shared) {
+        if self.saving.is_some() {
             return;
         }
-        let edit = match self.edit(cx) {
-            Ok(edit) => edit,
-            Err(error) => {
-                self.error = Some(crate::db::message(&error).into());
-                cx.notify();
-                return;
+        match self.edit() {
+            Ok(edit) => {
+                let database = self.database.clone();
+                self.saving = Some(shared.run(move || edit.apply(&mut database.connect()?)));
             }
-        };
-        self.saving = true;
-        cx.notify();
-        let database = self.database.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { edit.apply(&mut database.connect()?) })
-                .await;
-            _ = this.update_in(cx, |this, window, cx| {
-                this.saving = false;
-                match result {
-                    Ok(()) => {
-                        window.close_dialog(cx);
-                        let saved = this.saved.clone();
-                        window.defer(cx, move |window, cx| saved(window, cx));
+            Err(error) => self.error = Some(crate::db::message(&error)),
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui<'_>, shared: &Shared) -> Option<Outcome> {
+        match Job::poll(&mut self.saving) {
+            Some(Ok(())) => return Some(Outcome::Saved(self.tab)),
+            Some(Err(error)) => self.error = Some(crate::db::message(&error)),
+            None => {}
+        }
+        // Enter adds a line to the text, so saving uses Ctrl+Enter.
+        if take_submit(ui).is_some() {
+            self.save(shared);
+        }
+        ui.row().w_fill().gap(16).items_center().children(|ui| {
+            let changed = ui
+                .radio_group(&mut self.kind)
+                .horizontal()
+                .children(|group| {
+                    for kind in InputKind::ALL {
+                        group.item(kind, kind.label());
                     }
-                    Err(error) => this.error = Some(crate::db::message(&error).into()),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+                });
+            if changed {
+                self.error = None;
+            }
+            let declared = &self.column.declared_type;
+            if !declared.is_empty() {
+                ui.spacer();
+                ui.text(tr!("edit.column_type", declared = declared))
+                    .text_sm()
+                    .muted();
+            }
+        });
+        let input = ui
+            .textarea(&mut self.text)
+            .multiline(6)
+            .aria_label(tr!("edit.new_value"))
+            .disabled(self.kind == InputKind::Null)
+            .response();
+        if !std::mem::replace(&mut self.opened, true) {
+            ui.focus_on_open(&input);
+        }
+        if input.changed() {
+            // Typing means the user wants a value, not NULL.
+            if self.kind == InputKind::Null {
+                self.kind = InputKind::for_column(&self.column);
+            }
+            self.error = None;
+        }
+        if self.replaces_blob {
+            ui.alert(tr!("edit.replaces_blob")).warning();
+        }
+        let preview = match self.edit() {
+            Ok(edit) => edit.preview(),
+            Err(error) => format!("-- {}", crate::db::message(&error)),
+        };
+        sql_preview(ui, &preview);
+        if let Some(error) = &self.error {
+            ui.alert(error).danger();
+        }
+        let save = format!("{}  {SECONDARY_ENTER}", tr!("edit.save"));
+        match footer(ui, &save, false, self.saving.is_some()) {
+            Some(true) => self.save(shared),
+            Some(false) => return Some(Outcome::Cancelled),
+            None => {}
+        }
+        None
     }
-}
-
-impl Render for EditDialog {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let preview = self.edit(cx);
-        let declared = &self.column.declared_type;
-        v_flex()
-            .gap_3()
-            // Enter adds a line to the text, so saving uses Ctrl+Enter.
-            .capture_action(cx.listener(|this, action: &input::Enter, window, cx| {
-                if action.secondary {
-                    cx.stop_propagation();
-                    this.save(window, cx);
-                }
-            }))
-            .child(
-                h_flex()
-                    .gap_4()
-                    .child(
-                        RadioGroup::horizontal("edit-kind")
-                            .children(InputKind::ALL.map(InputKind::label))
-                            .selected_index(
-                                InputKind::ALL.iter().position(|kind| *kind == self.kind),
-                            )
-                            .on_change(cx.listener(|this, ix: &usize, _, cx| {
-                                this.kind = InputKind::ALL[*ix];
-                                this.error = None;
-                                cx.notify();
-                            })),
-                    )
-                    .when(!declared.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(tr!("edit.column_type", declared = declared)),
-                        )
-                    }),
-            )
-            .child(
-                Textarea::new(&self.input)
-                    .aria_label(tr!("edit.new_value"))
-                    .disabled(self.kind == InputKind::Null),
-            )
-            .when(self.replaces_blob, |this| {
-                this.child(Alert::warning("edit-blob", tr!("edit.replaces_blob")))
-            })
-            .child(sql_preview(
-                match &preview {
-                    Ok(edit) => edit.preview(),
-                    Err(error) => format!("-- {}", crate::db::message(error)),
-                },
-                cx,
-            ))
-            .when_some(self.error.clone(), |this, error| {
-                this.child(Alert::error("edit-error", error))
-            })
-    }
-}
-
-/// A box with the SQL that is about to run.
-pub fn sql_preview(sql: String, cx: &App) -> impl IntoElement {
-    const MAX_CHARS: usize = 1500;
-    let sql = match sql.char_indices().nth(MAX_CHARS) {
-        Some((end, _)) => format!("{}…", &sql[..end]),
-        None => sql,
-    };
-    div()
-        .w_full()
-        .max_h(px(160.))
-        .overflow_hidden()
-        .p_2()
-        .rounded(cx.theme().radius)
-        .bg(cx.theme().muted)
-        .text_sm()
-        .font_family(cx.theme().mono_font_family.clone())
-        .child(sql)
 }

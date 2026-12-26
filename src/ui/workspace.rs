@@ -2,48 +2,28 @@
 
 use std::{
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result};
-use gpui_kit::{
-    AnyElement, App, AppContext as _, AsyncWindowContext, Context, Entity, ExternalPaths,
-    FocusHandle, Focusable, InteractiveElement as _, IntoElement, ParentElement as _,
-    PathPromptOptions, Render, ScrollHandle, SharedString, Styled as _, Subscription, Task,
-    WeakEntity, Window,
-    component::{
-        ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Selectable as _,
-        Sizable as _, Theme, ThemeMode, TitleBar, WindowExt as _,
-        button::{Button, ButtonVariant, ButtonVariants as _},
-        h_flex,
-        input::{Editor, EditorState},
-        list::{List, ListEvent, ListState},
-        menu::{DropdownMenu as _, PopupMenuItem},
-        resizable::{h_resizable, resizable_panel},
-        status_bar::StatusBar,
-        tab::{Tab, TabBar},
-        v_flex,
-    },
-    div,
-    prelude::FluentBuilder as _,
-    px,
-};
+use cpui::{Appearance, FileDialog, FileDialogOutcome, IconName, Ui, Window};
 
 use super::{
-    CloseTab, ConnectD1, NewDatabase, NewQuery, NextTab, OpenDatabase, PreviousTab, Refresh,
-    completion::SharedSchema,
+    Command, Export, Job, Request, Shared,
     d1_dialog::D1Dialog,
-    notify_error, object_icon,
+    dialog::{Action, Confirm, Dialog, Outcome},
     query_tab::QueryTab,
     sidebar::Sidebar,
-    table_tab::{TabEvent, TableTab},
+    sql_view, start_directory,
+    table_tab::{TableTab, icon_button},
 };
 use crate::i18n::{self, Language, tr, tr_count};
 use crate::{
     db::{
         ChangeWatch, Database,
         d1::{Address, Remote},
-        schema::{ObjectKind, Schema},
+        export,
+        schema::{ObjectKind, Schema, SchemaObject},
         value::{format_bytes, quote_identifier},
     },
     secrets,
@@ -65,18 +45,18 @@ fn folder(path: &Path) -> String {
 }
 
 enum TabView {
-    Table(Entity<TableTab>),
-    Query(Entity<QueryTab>),
+    Table(Box<TableTab>),
+    Query(Box<QueryTab>),
     /// The SQL that created an index or trigger.
-    Definition(Entity<EditorState>),
+    Definition(String),
 }
 
 struct WorkspaceTab {
     id: u64,
-    title: SharedString,
-    icon: gpui_kit::assets::IconName,
+    title: String,
+    /// `None` for queries.
+    kind: Option<ObjectKind>,
     view: TabView,
-    _subscription: Option<Subscription>,
 }
 
 /// How often the open table can be refreshed, in seconds.
@@ -85,136 +65,115 @@ const REFRESH_INTERVALS: [u64; 4] = [5, 10, 30, 60];
 /// nothing seems to have changed.
 const FULL_REFRESH: u64 = 60;
 
-pub struct Workspace {
-    database: Option<Database>,
-    file_size: Option<u64>,
-    schema: SharedSchema,
-    sidebar: Entity<ListState<Sidebar>>,
-    tabs: Vec<WorkspaceTab>,
-    active: usize,
-    tab_scroll: ScrollHandle,
-    next_id: u64,
-    next_query: usize,
-    opening: bool,
-    schema_task: Task<()>,
-    /// Seconds between automatic refreshes. Off for every newly opened database,
-    /// because Cloudflare bills them.
-    auto_refresh: Option<u64>,
-    auto_refresh_task: Task<()>,
-    focus_handle: FocusHandle,
-    _subscriptions: Vec<Subscription>,
+/// Neither files nor D1 report changes made elsewhere, so this looks for them
+/// regularly: in the list of tables and in the table that is open. Queries
+/// are not repeated.
+struct AutoRefresh {
+    seconds: u64,
+    watch: Option<ChangeWatch>,
+    since_read: u64,
+    read_tab: Option<u64>,
+    step: Step,
 }
 
-impl Focusable for Workspace {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
+enum Step {
+    Wait(Instant),
+    /// Looks whether anything has changed.
+    Look(Option<Job<(ChangeWatch, bool)>>),
+    ReadSchema(Option<Job<Result<Schema>>>),
+    /// Waits for this tab.
+    ReadTable(u64),
+    /// Last, because reading can move the count of changes as well.
+    Watch(Option<Job<Option<ChangeWatch>>>),
+}
+
+type Opening = Job<Result<(Database, Schema)>>;
+
+pub struct Workspace {
+    shared: Shared,
+    database: Option<Database>,
+    file_size: Option<u64>,
+    schema: Schema,
+    sidebar: Sidebar,
+    sidebar_width: f32,
+    tabs: Vec<WorkspaceTab>,
+    active: usize,
+    next_id: u64,
+    next_query: usize,
+    opening: Option<Opening>,
+    /// Removed from the recent list if opening it fails.
+    forget: Option<PathBuf>,
+    schema_job: Option<Job<Result<Schema>>>,
+    /// Off for every newly opened database, because Cloudflare bills it.
+    refresh: Option<AutoRefresh>,
+    dialog: Option<(u64, Box<Dialog>)>,
+    /// A change that was confirmed, and the tab it belongs to.
+    applying: Option<(u64, Option<Job<Result<()>>>)>,
+    /// An export that waits for a file location.
+    export: Option<Box<Export>>,
+    exporting: Option<Job<Result<String>>>,
+    title_changed: bool,
 }
 
 impl Workspace {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let sidebar = cx.new(|cx| ListState::new(Sidebar::default(), window, cx).searchable(true));
-        let subscription = cx.subscribe_in(&sidebar, window, |this, _, event, window, cx| {
-            if let ListEvent::Confirm(ix) = event {
-                this.open_object(*ix, window, cx);
-            }
-        });
-        let focus_handle = cx.focus_handle();
-        focus_handle.focus(window, cx);
-
-        let this = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |window, cx| {
-            this.update(cx, |this, cx| this.should_close(window, cx))
-                .unwrap_or(true)
-        });
-
+    pub fn new(settings: Settings) -> Self {
         Self {
+            shared: Shared::new(settings),
             database: None,
             file_size: None,
-            schema: Default::default(),
-            sidebar,
+            schema: Schema::default(),
+            sidebar: Sidebar::default(),
+            sidebar_width: 240.,
             tabs: vec![],
             active: 0,
-            tab_scroll: ScrollHandle::new(),
             next_id: 0,
             next_query: 1,
-            opening: false,
-            schema_task: Task::ready(()),
-            auto_refresh: None,
-            auto_refresh_task: Task::ready(()),
-            focus_handle,
-            _subscriptions: vec![subscription],
+            opening: None,
+            forget: None,
+            schema_job: None,
+            refresh: None,
+            dialog: None,
+            applying: None,
+            export: None,
+            exporting: None,
+            title_changed: false,
         }
     }
 
     // --- Opening databases ---
 
-    fn prompt_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(tr!("workspace.open_button").into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = paths.await;
-            _ = this.update_in(cx, |this, window, cx| match result {
-                Ok(Ok(Some(paths))) => {
-                    if let Some(path) = paths.into_iter().next() {
-                        this.open_path(path, window, cx);
-                    }
-                }
-                Ok(Err(error)) => notify_error(&error, window, cx),
-                _ => {}
-            });
-        })
-        .detach();
+    fn prompt_open(&self, ui: &mut Ui<'_>) {
+        let dialog = FileDialog::open_file()
+            .title(tr!("workspace.open"))
+            .directory(start_directory(self.database.as_ref()));
+        ui.show_file_dialog("open", dialog);
     }
 
-    fn prompt_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let directory = self
-            .database
-            .as_ref()
-            .and_then(|database| database.path()?.parent())
-            .map(Path::to_path_buf)
-            .or_else(dirs::document_dir)
-            .unwrap_or_default();
-        let path = cx.prompt_for_new_path(&directory, Some("database.db"));
-        cx.spawn_in(window, async move |this, cx| {
-            let result = path.await;
-            _ = this.update_in(cx, |this, window, cx| match result {
-                Ok(Ok(Some(path))) => {
-                    this.open_with(move || Database::create(path), None, window, cx);
-                }
-                Ok(Err(error)) => notify_error(&error, window, cx),
-                _ => {}
-            });
-        })
-        .detach();
+    fn prompt_create(&self, ui: &mut Ui<'_>) {
+        let dialog = FileDialog::save_file()
+            .title(tr!("workspace.create"))
+            .directory(start_directory(self.database.as_ref()))
+            .file_name("database.db");
+        ui.show_file_dialog("create", dialog);
     }
 
-    pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_path(&mut self, path: PathBuf) {
         let missing = (!path.exists()).then(|| path.clone());
-        self.open_with(move || Database::open(path, false), missing, window, cx);
+        self.open_with(move || Database::open(path, false), missing);
     }
 
-    fn prompt_d1(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let this = cx.entity().downgrade();
-        let chosen = move |remote: Remote, window: &mut Window, cx: &mut App| {
-            _ = this.update(cx, |this, cx| {
-                this.open_with(move || Ok(Database::d1(remote)), None, window, cx);
-            });
-        };
-        D1Dialog::open(std::rc::Rc::new(chosen), window, cx);
+    fn prompt_d1(&mut self) {
+        let dialog = Dialog::D1(D1Dialog::new(&self.shared));
+        self.shared.requests.push(Request::Dialog(Box::new(dialog)));
     }
 
     /// Opens a D1 database from the recent list with the saved token.
-    fn open_d1(&mut self, address: Address, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_d1(&mut self, address: Address) {
         let open = move || {
             let token = secrets::load(&address.account)?.with_context(|| tr!("d1.no_token"))?;
             Ok(Database::d1(Remote { address, token }))
         };
-        self.open_with(open, None, window, cx);
+        self.open_with(open, None);
     }
 
     /// `forget` is removed from the recent list if this fails.
@@ -222,57 +181,30 @@ impl Workspace {
         &mut self,
         open: impl FnOnce() -> Result<Database> + Send + 'static,
         forget: Option<PathBuf>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
     ) {
-        if self.opening {
+        if self.opening.is_some() {
             return;
         }
-        if self.has_busy_query(cx) {
-            let error = anyhow::anyhow!(tr!("error.busy_open"));
-            notify_error(&error, window, cx);
+        if self.has_busy_query() {
+            self.shared.error(&anyhow::anyhow!(tr!("error.busy_open")));
             return;
         }
-        self.opening = true;
-        cx.notify();
-        cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    let database = open()?;
-                    let schema = Schema::load(&database.reader()?)?;
-                    Ok((database, schema))
-                })
-                .await;
-            _ = this.update_in(cx, |this, window, cx| {
-                this.opening = false;
-                match result {
-                    Ok((database, schema)) => this.opened(database, schema, window, cx),
-                    Err(error) => {
-                        if let Some(path) = forget {
-                            Settings::update(cx, |settings| settings.forget_database(&path));
-                        }
-                        notify_error(&error, window, cx);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        self.forget = forget;
+        self.opening = Some(self.shared.run(move || {
+            let database = open()?;
+            let schema = Schema::load(&database.reader()?)?;
+            Ok((database, schema))
+        }));
     }
 
-    fn opened(
-        &mut self,
-        database: Database,
-        schema: Schema,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.remember_drafts(cx);
+    fn opened(&mut self, database: Database, schema: Schema) {
+        self.remember_drafts();
         self.tabs.clear();
         self.active = 0;
         self.next_query = 1;
-        self.set_auto_refresh(None, window, cx);
-        Settings::update(cx, |settings| {
+        self.refresh = None;
+        self.schema_job = None;
+        self.shared.settings.update(|settings| {
             if let Some(path) = database.path() {
                 settings.remember_database(path);
             }
@@ -280,979 +212,916 @@ impl Workspace {
                 settings.remember_d1(&remote.address);
             }
         });
-        window.set_window_title(&format!("{} — Litable", database.name()));
+        self.title_changed = true;
         self.database = Some(database);
-        self.sidebar.update(cx, |sidebar, cx| {
-            sidebar.set_selected_index(None, window, cx);
-        });
-        self.set_schema(schema, window, cx);
-        self.focus_active(window, cx);
+        self.sidebar.clear_selection();
+        self.set_schema(schema);
     }
 
-    fn set_schema(&mut self, schema: Schema, window: &mut Window, cx: &mut Context<Self>) {
+    fn set_schema(&mut self, schema: Schema) {
         self.file_size = self
             .database
             .as_ref()
             .and_then(|database| std::fs::metadata(database.path()?).ok())
             .map(|metadata| metadata.len());
-        *self.schema.borrow_mut() = schema.clone();
-        self.sidebar.update(cx, |sidebar, cx| {
-            // The object may have moved to another place in the list.
-            let selected = sidebar
-                .selected_index()
-                .and_then(|ix| sidebar.delegate().object(ix))
-                .map(|object| object.name.clone());
-            sidebar.delegate_mut().set_schema(schema);
-            let selected = selected.and_then(|name| sidebar.delegate().find(&name));
-            sidebar.set_selected_index(selected, window, cx);
-            cx.notify();
-        });
-        cx.notify();
+        self.sidebar.set_schema(&schema);
+        self.schema = schema;
     }
 
-    fn reload_schema(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(database) = self.database.clone() else {
-            return;
-        };
-        self.schema_task = cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { Schema::load(&database.reader()?) })
-                .await;
-            _ = this.update_in(cx, |this, window, cx| match result {
-                Ok(schema) => {
-                    if *this.schema.borrow() != schema {
-                        this.set_schema(schema, window, cx);
-                    }
-                }
-                Err(error) => notify_error(&error, window, cx),
-            });
-        });
+    fn load_schema(&self) -> Option<Job<Result<Schema>>> {
+        let database = self.database.clone()?;
+        let job = move || Schema::load(&database.reader()?);
+        Some(self.shared.run(job))
     }
 
-    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.reload_schema(window, cx);
-        self.refresh_tables(None, window, cx);
+    fn refresh(&mut self) {
+        self.schema_job = self.load_schema();
+        self.refresh_tables(None);
     }
 
-    /// Neither files nor D1 report changes made elsewhere, so this looks for them
-    /// regularly: in the list of tables and in the table that is open. Queries
-    /// are not repeated.
-    pub fn set_auto_refresh(
-        &mut self,
-        seconds: Option<u64>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.auto_refresh = seconds;
-        self.auto_refresh_task = Task::ready(());
-        cx.notify();
-        let Some(seconds) = seconds else {
-            return;
-        };
-        self.auto_refresh_task = cx.spawn_in(window, async move |this, cx| {
-            let mut watch: Option<ChangeWatch> = None;
-            let mut since_read = 0;
-            let mut read_tab = None;
-            loop {
-                let Ok(target) = this.update_in(cx, |this, window, cx| {
-                    // A dialog may be about to change the row it was opened for.
-                    let idle = !window.has_active_dialog(cx);
-                    let database = this.database.clone().filter(|_| idle)?;
-                    Some((database, this.tabs.get(this.active).map(|tab| tab.id)))
-                }) else {
-                    return;
-                };
-                if let Some((database, tab)) = target {
-                    let mut unchanged = false;
-                    if since_read < FULL_REFRESH && tab == read_tab {
-                        let database = database.clone();
-                        let look = cx.background_spawn(async move {
-                            let changed = match (&mut watch, database.reader()) {
-                                (Some(watch), Ok(session)) => watch.changed(&session),
-                                _ => true,
-                            };
-                            (watch, changed)
-                        });
-                        let (looked, changed) = look.await;
-                        watch = looked;
-                        unchanged = !changed;
-                    }
-                    if !unchanged {
-                        if !Self::refresh_open(&this, database.clone(), cx).await {
-                            return;
-                        }
-                        // Last, because reading can move the count as well.
-                        watch = cx
-                            .background_spawn(async move {
-                                ChangeWatch::start(&database.reader().ok()?)
-                            })
-                            .await;
-                        since_read = 0;
-                        read_tab = tab;
-                    }
-                }
-                cx.background_executor()
-                    .timer(Duration::from_secs(seconds))
-                    .await;
-                since_read += seconds;
-            }
-        });
-    }
-
-    /// Reads the list of tables and the open table again. Returns `false` when
-    /// that failed and the automatic refresh has to stop.
-    async fn refresh_open(
-        this: &WeakEntity<Self>,
-        database: Database,
-        cx: &mut AsyncWindowContext,
-    ) -> bool {
-        let schema = cx
-            .background_spawn(async move { Schema::load(&database.reader()?) })
-            .await;
-        let table = this.update_in(cx, |this, window, cx| match schema {
-            Ok(schema) => {
-                if *this.schema.borrow() != schema {
-                    this.set_schema(schema, window, cx);
-                }
-                let tab = this.tabs.get(this.active).map(|tab| &tab.view);
-                Some(match tab {
-                    Some(TabView::Table(table)) => {
-                        table.update(cx, |table, cx| table.refresh_quietly(window, cx))
-                    }
-                    _ => Task::ready(()),
-                })
-            }
-            // Trying again would only repeat the message.
-            Err(error) => {
-                this.auto_refresh = None;
-                cx.notify();
-                notify_error(&error.context(tr!("refresh.stopped")), window, cx);
-                None
-            }
-        });
-        match table {
-            Ok(Some(table)) => {
-                table.await;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn refresh_tables(&mut self, except: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
-        for tab in &self.tabs {
-            if let TabView::Table(table) = &tab.view
+    fn refresh_tables(&mut self, except: Option<u64>) {
+        for tab in &mut self.tabs {
+            if let TabView::Table(table) = &mut tab.view
                 && Some(tab.id) != except
             {
-                table.update(cx, |table, cx| table.refresh(window, cx));
+                table.refresh(&self.shared);
             }
         }
     }
 
-    pub fn toggle_read_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn data_changed(&mut self, source: u64) {
+        self.schema_job = self.load_schema();
+        self.refresh_tables(Some(source));
+    }
+
+    pub fn toggle_read_only(&mut self) {
         let Some(database) = &self.database else {
             return;
         };
-        if self.has_busy_query(cx) {
-            let error = anyhow::anyhow!(tr!("error.busy_mode"));
-            notify_error(&error, window, cx);
+        if self.has_busy_query() {
+            self.shared.error(&anyhow::anyhow!(tr!("error.busy_mode")));
             return;
         }
         let database = database.with_read_only(!database.read_only());
-        for tab in &self.tabs {
-            match &tab.view {
-                TabView::Table(table) => table.update(cx, |table, cx| {
-                    table.set_database(database.clone(), window, cx);
-                }),
-                TabView::Query(query) => {
-                    query.update(cx, |query, cx| query.set_database(database.clone(), cx));
-                }
+        for tab in &mut self.tabs {
+            match &mut tab.view {
+                TabView::Table(table) => table.set_database(database.clone(), &self.shared),
+                TabView::Query(query) => query.set_database(database.clone()),
                 TabView::Definition(_) => {}
             }
         }
         self.database = Some(database);
-        cx.notify();
     }
 
-    pub fn set_language(
-        &mut self,
-        language: Language,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn set_language(&mut self, language: Language) {
         i18n::set_current(language);
-        Settings::update(cx, |settings| settings.language = language);
-        for tab in &self.tabs {
-            if let TabView::Table(table) = &tab.view {
-                table.update(cx, |table, cx| table.language_changed(window, cx));
+        self.shared
+            .settings
+            .update(|settings| settings.language = language);
+        for tab in &mut self.tabs {
+            if let TabView::Table(table) = &mut tab.view {
+                table.language_changed();
             }
         }
-        window.refresh();
+    }
+
+    // --- Automatic refresh ---
+
+    pub fn set_auto_refresh(&mut self, seconds: Option<u64>) {
+        self.refresh = seconds.map(|seconds| AutoRefresh {
+            seconds,
+            watch: None,
+            since_read: 0,
+            read_tab: None,
+            step: Step::Wait(Instant::now()),
+        });
+    }
+
+    fn poll_auto_refresh(&mut self, ui: &mut Ui<'_>) {
+        let Some(mut refresh) = self.refresh.take() else {
+            return;
+        };
+        while let Some(step) = self.next_step(&mut refresh) {
+            match step {
+                Ok(step) => refresh.step = step,
+                // Trying again would only repeat the message.
+                Err(error) => {
+                    self.shared.error(&error.context(tr!("refresh.stopped")));
+                    return;
+                }
+            }
+        }
+        if let Step::Wait(until) = refresh.step {
+            ui.request_repaint_after(until.saturating_duration_since(Instant::now()));
+        }
+        self.refresh = Some(refresh);
+    }
+
+    /// Returns `None` as long as the current step is not finished.
+    fn next_step(&mut self, refresh: &mut AutoRefresh) -> Option<Result<Step>> {
+        let pause = Duration::from_secs(refresh.seconds);
+        let tab = self.tabs.get(self.active).map(|tab| tab.id);
+        let step = match &mut refresh.step {
+            Step::Wait(until) => {
+                if Instant::now() < *until {
+                    return None;
+                }
+                refresh.since_read += refresh.seconds;
+                // A dialog may be about to change the row it was opened for.
+                match self.database.clone().filter(|_| self.dialog.is_none()) {
+                    None => Step::Wait(Instant::now() + pause),
+                    Some(database) => {
+                        let recent = refresh.since_read < FULL_REFRESH && tab == refresh.read_tab;
+                        match refresh.watch.take().filter(|_| recent) {
+                            Some(mut watch) => Step::Look(Some(self.shared.run(move || {
+                                let changed = match database.reader() {
+                                    Ok(session) => watch.changed(&session),
+                                    Err(_) => true,
+                                };
+                                (watch, changed)
+                            }))),
+                            None => Step::ReadSchema(self.load_schema()),
+                        }
+                    }
+                }
+            }
+            Step::Look(job) => match Job::poll(job) {
+                Some((watch, false)) => {
+                    refresh.watch = Some(watch);
+                    Step::Wait(Instant::now() + pause)
+                }
+                None if job.is_some() => return None,
+                _ => Step::ReadSchema(self.load_schema()),
+            },
+            Step::ReadSchema(job) => match Job::poll(job) {
+                Some(Ok(schema)) => {
+                    if self.schema != schema {
+                        self.set_schema(schema);
+                    }
+                    refresh.read_tab = tab;
+                    let active = self.tabs.get_mut(self.active);
+                    if let Some(TabView::Table(table)) = active.map(|tab| &mut tab.view) {
+                        table.refresh_quietly(&self.shared);
+                    }
+                    Step::ReadTable(tab.unwrap_or_default())
+                }
+                Some(Err(error)) => return Some(Err(error)),
+                None if job.is_some() => return None,
+                None => Step::Wait(Instant::now() + pause),
+            },
+            Step::ReadTable(id) => {
+                let waiting = self.tabs.iter().any(|tab| {
+                    tab.id == *id
+                        && matches!(&tab.view, TabView::Table(table) if table.is_refreshing())
+                });
+                if waiting {
+                    return None;
+                }
+                let database = self.database.clone()?;
+                Step::Watch(Some(
+                    self.shared
+                        .run(move || ChangeWatch::start(&database.reader().ok()?)),
+                ))
+            }
+            Step::Watch(job) => match Job::poll(job) {
+                None if job.is_some() => return None,
+                watch => {
+                    refresh.watch = watch.flatten();
+                    refresh.since_read = 0;
+                    Step::Wait(Instant::now() + pause)
+                }
+            },
+        };
+        Some(Ok(step))
     }
 
     // --- Tabs ---
 
-    fn open_object(&mut self, ix: IndexPath, window: &mut Window, cx: &mut Context<Self>) {
-        let object = self.sidebar.read(cx).delegate().object(ix).cloned();
-        let (Some(object), Some(database)) = (object, self.database.clone()) else {
-            return;
-        };
-        let title = SharedString::from(object.name.clone());
-        let icon = object_icon(object.kind);
-        // Object names are unique, so the same icon and title mean the same object.
-        let existing = self.tabs.iter().position(|tab| {
-            !matches!(tab.view, TabView::Query(_)) && tab.title == title && tab.icon == icon
-        });
-        if let Some(ix) = existing {
-            self.activate(ix, window, cx);
-            return;
-        }
-        if object.kind.has_rows() {
-            let table = cx.new(|cx| TableTab::new(database, object.name, window, cx));
-            let id = self.next_id;
-            let subscription = cx.subscribe_in(
-                &table,
-                window,
-                move |this, _, event, window, cx| match event {
-                    TabEvent::DataChanged => this.data_changed(id, window, cx),
-                },
-            );
-            self.add_tab(
-                title,
-                icon,
-                TabView::Table(table),
-                Some(subscription),
-                window,
-                cx,
-            );
-        } else {
-            let editor = cx.new(|cx| {
-                EditorState::new(window, cx)
-                    .language("sql")
-                    .default_value(object.sql)
-            });
-            self.add_tab(title, icon, TabView::Definition(editor), None, window, cx);
-        }
-    }
-
-    pub fn new_query(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_object(&mut self, object: SchemaObject) {
         let Some(database) = self.database.clone() else {
             return;
         };
-        let schema = self.schema.clone();
-        let query = cx.new(|cx| QueryTab::new(database, text, schema, window, cx));
-        let id = self.next_id;
-        let subscription =
-            cx.subscribe_in(
-                &query,
-                window,
-                move |this, _, event, window, cx| match event {
-                    TabEvent::DataChanged => this.data_changed(id, window, cx),
-                },
-            );
-        let title = tr!("workspace.query_title", number = self.next_query).into();
+        // Object names are unique, so the same kind and title mean the same object.
+        let existing = self
+            .tabs
+            .iter()
+            .position(|tab| tab.kind == Some(object.kind) && tab.title == object.name);
+        if let Some(ix) = existing {
+            self.activate(ix);
+            return;
+        }
+        let title = object.name.clone();
+        let view = if object.kind.has_rows() {
+            let id = self.next_id;
+            let table = TableTab::new(id, database, object.name, &self.shared);
+            TabView::Table(Box::new(table))
+        } else {
+            TabView::Definition(object.sql)
+        };
+        self.add_tab(title, Some(object.kind), view);
+    }
+
+    pub fn new_query(&mut self, text: String) {
+        let Some(database) = self.database.clone() else {
+            return;
+        };
+        let query = QueryTab::new(self.next_id, database, text);
+        let title = tr!("workspace.query_title", number = self.next_query);
         self.next_query += 1;
-        self.add_tab(
-            title,
-            gpui_kit::assets::IconName::SquareTerminal,
-            TabView::Query(query),
-            Some(subscription),
-            window,
-            cx,
-        );
+        self.add_tab(title, None, TabView::Query(Box::new(query)));
     }
 
     /// A new query that starts with a SELECT for the table being viewed.
-    fn new_query_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn new_query_here(&mut self) {
         let text = match self.tabs.get(self.active).map(|tab| &tab.view) {
             Some(TabView::Table(table)) => format!(
                 "SELECT * FROM {} LIMIT 100;",
-                quote_identifier(table.read(cx).name())
+                quote_identifier(table.name())
             ),
             _ => String::new(),
         };
-        self.new_query(text, window, cx);
+        self.new_query(text);
     }
 
-    fn add_tab(
-        &mut self,
-        title: SharedString,
-        icon: gpui_kit::assets::IconName,
-        view: TabView,
-        subscription: Option<Subscription>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn add_tab(&mut self, title: String, kind: Option<ObjectKind>, view: TabView) {
         self.tabs.push(WorkspaceTab {
             id: self.next_id,
             title,
-            icon,
+            kind,
             view,
-            _subscription: subscription,
         });
         self.next_id += 1;
-        self.activate(self.tabs.len() - 1, window, cx);
+        self.activate(self.tabs.len() - 1);
     }
 
-    fn data_changed(&mut self, source: u64, window: &mut Window, cx: &mut Context<Self>) {
-        self.reload_schema(window, cx);
-        self.refresh_tables(Some(source), window, cx);
-    }
-
-    /// Shows a tab and scrolls to it.
-    fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.tab_scroll.scroll_to_item(ix);
-        self.select_tab(ix, window, cx);
-    }
-
-    fn select_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// Shows a tab. The tab bar scrolls to it by itself.
+    fn activate(&mut self, ix: usize) {
         self.active = ix;
-        self.focus_active(window, cx);
-        cx.notify();
+        self.focus_active();
     }
 
-    fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.tabs.get(self.active).map(|tab| &tab.view) {
-            Some(TabView::Table(table)) => {
-                let table = table.clone();
-                table.update(cx, |table, cx| table.focus_table(window, cx));
-            }
-            Some(TabView::Query(query)) => {
-                let query = query.clone();
-                query.update(cx, |query, cx| query.focus_editor(window, cx));
-            }
-            _ => self.focus_handle.focus(window, cx),
+    fn focus_active(&mut self) {
+        match self.tabs.get_mut(self.active).map(|tab| &mut tab.view) {
+            Some(TabView::Table(table)) => table.focus_table(),
+            Some(TabView::Query(query)) => query.focus_editor(),
+            _ => {}
         }
     }
 
-    fn step_tab(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+    fn step_tab(&mut self, step: isize) {
         let count = self.tabs.len() as isize;
         if count > 0 {
             let ix = (self.active as isize + step).rem_euclid(count);
-            self.activate(ix as usize, window, cx);
+            self.activate(ix as usize);
         }
     }
 
-    fn close_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    fn close_tab(&mut self, id: u64) {
         let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) else {
             return;
         };
-        let busy = matches!(&tab.view, TabView::Query(query) if query.read(cx).is_busy());
-        if !busy {
-            self.remove_tab(id, window, cx);
-            return;
+        if matches!(&tab.view, TabView::Query(query) if query.is_busy()) {
+            let title = tr!("workspace.close_title", name = tab.title);
+            self.confirm_busy(title, Action::CloseTab(id));
+        } else {
+            self.remove_tab(id);
         }
-        let title = tr!("workspace.close_title", name = tab.title);
-        let this = cx.entity().downgrade();
-        confirm_busy(title, window, cx, move |window, cx| {
-            _ = this.update(cx, |this, cx| this.remove_tab(id, window, cx));
-        });
     }
 
-    fn remove_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_busy(&mut self, title: String, action: Action) {
+        let confirm = Confirm {
+            title,
+            description: tr!("workspace.close_busy"),
+            sql: None,
+            confirm: tr!("common.close"),
+            action,
+        };
+        let request = Request::Dialog(Box::new(Dialog::Confirm(confirm)));
+        self.shared.requests.push(request);
+    }
+
+    fn remove_tab(&mut self, id: u64) {
         let Some(ix) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
         if let TabView::Query(query) = &self.tabs[ix].view {
-            let text = query.read(cx).text(cx);
-            Settings::update(cx, |settings| settings.remember_query(&text));
+            self.shared
+                .settings
+                .update(|settings| settings.remember_query(query.text()));
         }
         self.tabs.remove(ix);
-        let was_active = self.active == ix;
         if self.active > ix || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
         }
-        if was_active {
-            self.tab_scroll.scroll_to_item(self.active);
-        }
-        self.focus_active(window, cx);
-        cx.notify();
+        self.focus_active();
     }
 
-    fn has_busy_query(&self, cx: &App) -> bool {
+    fn has_busy_query(&self) -> bool {
         self.tabs
             .iter()
-            .any(|tab| matches!(&tab.view, TabView::Query(query) if query.read(cx).is_busy()))
+            .any(|tab| matches!(&tab.view, TabView::Query(query) if query.is_busy()))
     }
 
     /// Query text goes into the history before its tab disappears.
-    fn remember_drafts(&self, cx: &mut App) {
+    fn remember_drafts(&mut self) {
         let drafts: Vec<_> = self
             .tabs
             .iter()
             .filter_map(|tab| match &tab.view {
-                TabView::Query(query) => Some(query.read(cx).text(cx)),
+                TabView::Query(query) => Some(query.text()),
                 _ => None,
             })
             .collect();
         if !drafts.is_empty() {
-            Settings::update(cx, |settings| {
-                for draft in &drafts {
+            self.shared.settings.update(|settings| {
+                for draft in drafts {
                     settings.remember_query(draft);
                 }
             });
         }
     }
 
-    fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.remember_drafts(cx);
-        if !self.has_busy_query(cx) {
-            return true;
+    // --- Events ---
+
+    /// Takes over what the background threads have finished.
+    fn poll(&mut self, ui: &mut Ui<'_>) {
+        match Job::poll(&mut self.opening) {
+            Some(Ok((database, schema))) => self.opened(database, schema),
+            Some(Err(error)) => {
+                if let Some(path) = self.forget.take() {
+                    self.shared
+                        .settings
+                        .update(|settings| settings.forget_database(&path));
+                }
+                self.shared.error(&error);
+            }
+            None => {}
         }
-        confirm_busy(
-            tr!("workspace.close_title", name = "Litable"),
-            window,
-            cx,
-            |window, _| {
-                window.remove_window();
-            },
-        );
-        false
+        match Job::poll(&mut self.schema_job) {
+            Some(Ok(schema)) if self.schema != schema => self.set_schema(schema),
+            Some(Err(error)) => self.shared.error(&error),
+            _ => {}
+        }
+        for tab in &mut self.tabs {
+            match &mut tab.view {
+                TabView::Table(table) => table.poll(&self.shared),
+                TabView::Query(query) => query.poll(&mut self.shared),
+                TabView::Definition(_) => {}
+            }
+        }
+        if let Some((tab, job)) = &mut self.applying {
+            let tab = *tab;
+            match Job::poll(job) {
+                Some(Ok(())) => self.saved(tab),
+                Some(Err(error)) => self.shared.error(&error),
+                None => {}
+            }
+            if self.applying.as_ref().is_some_and(|(_, job)| job.is_none()) {
+                self.applying = None;
+            }
+        }
+        match Job::poll(&mut self.exporting) {
+            Some(Ok(message)) => self.shared.success(message),
+            Some(Err(error)) => self.shared.error(&error),
+            None => {}
+        }
+        self.poll_auto_refresh(ui);
+    }
+
+    fn saved(&mut self, id: u64) {
+        let tab = self.tabs.iter_mut().find(|tab| tab.id == id);
+        if let Some(TabView::Table(table)) = tab.map(|tab| &mut tab.view) {
+            table.refresh(&self.shared);
+        }
+        self.data_changed(id);
+    }
+
+    fn handle_commands(&mut self, ui: &mut Ui<'_>) {
+        if ui.action(Command::OpenDatabase) {
+            self.prompt_open(ui);
+        }
+        if ui.action(Command::NewDatabase) {
+            self.prompt_create(ui);
+        }
+        if ui.action(Command::NewQuery) {
+            self.new_query_here();
+        }
+        if ui.action(Command::CloseTab)
+            && let Some(id) = self.tabs.get(self.active).map(|tab| tab.id)
+        {
+            self.close_tab(id);
+        }
+        if ui.action(Command::NextTab) {
+            self.step_tab(1);
+        }
+        if ui.action(Command::PreviousTab) {
+            self.step_tab(-1);
+        }
+        if ui.action(Command::Refresh) {
+            self.refresh();
+        }
+        if let Some(path) = ui.dropped_files().first().cloned() {
+            self.open_path(path);
+        }
+    }
+
+    fn handle_file_dialogs(&mut self, ui: &Ui<'_>) {
+        for key in ["open", "create", "export"] {
+            let path = match ui.file_dialog_outcome(key) {
+                Some(FileDialogOutcome::Chosen(paths)) => paths.first().cloned(),
+                Some(FileDialogOutcome::Unavailable) => {
+                    let error = anyhow::anyhow!(tr!("error.file_dialog"));
+                    self.shared.error(&error);
+                    None
+                }
+                _ => None,
+            };
+            let Some(path) = path else {
+                continue;
+            };
+            match key {
+                "open" => self.open_path(path),
+                "create" => self.open_with(move || Database::create(path), None),
+                _ => self.export_to(path),
+            }
+        }
+    }
+
+    fn export_to(&mut self, path: PathBuf) {
+        let Some(export) = self.export.take() else {
+            return;
+        };
+        let Export {
+            source,
+            format,
+            run,
+        } = *export;
+        // The message is made here, in the language of the interface.
+        let done = path.display().to_string();
+        self.exporting = Some(self.shared.run(move || {
+            let count = run(&|session| export::export(session, &source, format, &path))?;
+            Ok(tr_count!("export.done", count, path = done))
+        }));
+    }
+
+    fn handle_requests(&mut self, ui: &mut Ui<'_>) {
+        for request in std::mem::take(&mut self.shared.requests) {
+            match request {
+                Request::Dialog(dialog) => {
+                    // A new key, so a dialog never starts with leftovers.
+                    self.next_id += 1;
+                    ui.open_dialog(self.next_id);
+                    self.dialog = Some((self.next_id, dialog));
+                }
+                Request::DataChanged(tab) => self.data_changed(tab),
+                Request::Export(export) => {
+                    let extension = export.format.extension();
+                    let name = super::file_name(&export.source.table);
+                    let dialog = FileDialog::save_file()
+                        .directory(start_directory(self.database.as_ref()))
+                        .file_name(format!("{name}.{extension}"))
+                        .filter(export.format.label(), &[extension]);
+                    ui.show_file_dialog("export", dialog);
+                    self.export = Some(export);
+                }
+            }
+        }
+    }
+
+    fn show_dialog(&mut self, ui: &mut Ui<'_>) {
+        let Some((key, dialog)) = &mut self.dialog else {
+            return;
+        };
+        let Some(outcome) = dialog.show(ui, *key, &mut self.shared) else {
+            return;
+        };
+        ui.close_dialog(*key);
+        self.dialog = None;
+        match outcome {
+            Outcome::Cancelled => {}
+            Outcome::Saved(tab) => self.saved(tab),
+            Outcome::Connect(remote) => self.open_with(move || Ok(Database::d1(remote)), None),
+            Outcome::Confirmed(Action::Apply {
+                tab,
+                database,
+                edit,
+            }) => {
+                let job = self
+                    .shared
+                    .run(move || edit.apply(&mut database.connect()?));
+                self.applying = Some((tab, Some(job)));
+            }
+            Outcome::Confirmed(Action::Run { tab, statements }) => {
+                let tab = self.tabs.iter_mut().find(|other| other.id == tab);
+                if let Some(TabView::Query(query)) = tab.map(|tab| &mut tab.view) {
+                    query.run(statements, &self.shared);
+                }
+            }
+            Outcome::Confirmed(Action::CloseTab(id)) => self.remove_tab(id),
+            Outcome::Confirmed(Action::Quit) => ui.quit(),
+        }
     }
 
     // --- Rendering ---
 
-    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let this = cx.entity().downgrade();
-        let name = match &self.database {
-            Some(database) => database.name(),
-            None => "Litable".into(),
-        };
-        let current = self
-            .database
-            .as_ref()
-            .and_then(|database| database.path())
-            .map(Path::to_path_buf);
-        let current_d1 = self
-            .database
-            .as_ref()
-            .and_then(|database| database.remote())
-            .map(|remote| remote.address.clone());
-        let dark = cx.theme().is_dark();
-        let language_target = this.clone();
-        let refresh_target = this.clone();
-        let auto_refresh = self.auto_refresh;
-        TitleBar::new()
-            // Windows treats the title bar as a drag area and swallows clicks on it,
-            // so every group of buttons has to cover it with `occlude`.
-            .child(
-                div().occlude().child(
-                    Button::new("database-menu")
-                        .ghost()
-                        .small()
-                        .icon(gpui_kit::assets::IconName::Database)
-                        .label(name)
-                        .dropdown_caret(true)
-                        .dropdown_menu(move |menu, _, cx| {
-                            let menu = menu
-                                .menu(tr!("workspace.open"), Box::new(OpenDatabase))
-                                .menu(tr!("workspace.create"), Box::new(NewDatabase))
-                                .menu(tr!("d1.connect"), Box::new(ConnectD1));
-                            let recent: Vec<_> = cx
-                                .global::<Settings>()
-                                .recent
-                                .iter()
-                                .filter(|path| Some(*path) != current.as_ref())
-                                .cloned()
-                                .collect();
-                            let recent_d1: Vec<_> = cx
-                                .global::<Settings>()
-                                .d1
-                                .iter()
-                                .filter(|address| Some(*address) != current_d1.as_ref())
-                                .cloned()
-                                .collect();
-                            if recent.is_empty() && recent_d1.is_empty() {
-                                return menu;
-                            }
-                            let menu =
-                                recent.into_iter().fold(
-                                    menu.separator()
-                                        .label(tr!("workspace.recent"))
-                                        .max_w(px(480.)),
-                                    |menu, path| {
-                                        let this = this.clone();
-                                        menu.item(
-                                            PopupMenuItem::new(format!(
-                                                "{}  {}",
-                                                file_name(&path),
-                                                folder(&path)
-                                            ))
-                                            .on_click(move |_, window, cx| {
-                                                _ = this.update(cx, |this, cx| {
-                                                    this.open_path(path.clone(), window, cx);
-                                                });
-                                            }),
-                                        )
-                                    },
-                                );
-                            recent_d1.into_iter().fold(menu, |menu, address| {
-                                let this = this.clone();
-                                menu.item(
-                                    PopupMenuItem::new(format!("{}  Cloudflare D1", address.name))
-                                        .on_click(move |_, window, cx| {
-                                            _ = this.update(cx, |this, cx| {
-                                                this.open_d1(address.clone(), window, cx);
-                                            });
-                                        }),
-                                )
-                            })
-                        }),
-                ),
-            )
-            .child(
-                h_flex()
-                    .occlude()
-                    .mr_2()
-                    .gap_1()
-                    .when_some(self.database.as_ref(), |this, database| {
-                        let locked = database.read_only();
-                        let remote = database.remote().is_some();
-                        this.child(
-                            Button::new("new-query")
-                                .ghost()
-                                .small()
-                                .icon(IconName::Plus)
-                                .label(tr!("workspace.query"))
-                                .tooltip_with_action(tr!("workspace.new_query"), &NewQuery, None)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.new_query_here(window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("auto-refresh")
-                                .ghost()
-                                .small()
-                                .icon(gpui_kit::assets::IconName::Timer)
-                                .when_some(auto_refresh, |this, seconds| {
-                                    this.label(tr!("unit.seconds", value = seconds))
-                                })
-                                .selected(auto_refresh.is_some())
-                                .tooltip(tr!("refresh.automatically"))
-                                .dropdown_menu(move |menu, _, _| {
-                                    let menu = menu.label(tr!("refresh.automatically"));
-                                    let menu = std::iter::once(None)
-                                        .chain(REFRESH_INTERVALS.map(Some))
-                                        .fold(menu, |menu, seconds| {
-                                            let this = refresh_target.clone();
-                                            let label = match seconds {
-                                                Some(seconds) => {
-                                                    tr!("refresh.every", count = seconds)
-                                                }
-                                                None => tr!("refresh.off"),
-                                            };
-                                            menu.item(
-                                                PopupMenuItem::new(label)
-                                                    .checked(seconds == auto_refresh)
-                                                    .on_click(move |_, window, cx| {
-                                                        _ = this.update(cx, |this, cx| {
-                                                            this.set_auto_refresh(
-                                                                seconds, window, cx,
-                                                            );
-                                                        });
-                                                    }),
-                                            )
-                                        });
-                                    match remote {
-                                        true => menu.separator().label(tr!("refresh.billed")),
-                                        false => menu,
-                                    }
-                                }),
-                        )
-                        .child(
-                            Button::new("read-only")
-                                .ghost()
-                                .small()
-                                .icon(if locked {
-                                    gpui_kit::assets::IconName::Lock
-                                } else {
-                                    gpui_kit::assets::IconName::LockOpen
-                                })
-                                .label(if locked {
-                                    tr!("workspace.read_only")
-                                } else {
-                                    tr!("workspace.writable")
-                                })
-                                .selected(locked)
-                                .tooltip(if locked {
-                                    tr!("workspace.allow_changes")
-                                } else {
-                                    tr!("workspace.block_changes")
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_read_only(window, cx);
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new("language")
-                            .ghost()
-                            .small()
-                            .icon(gpui_kit::assets::IconName::Languages)
-                            .tooltip(tr!("language.choose"))
-                            .dropdown_menu(move |menu, _, _| {
-                                Language::ALL.into_iter().fold(menu, |menu, language| {
-                                    let this = language_target.clone();
-                                    menu.item(
-                                        PopupMenuItem::new(language.name())
-                                            .checked(language == i18n::current())
-                                            .on_click(move |_, window, cx| {
-                                                _ = this.update(cx, |this, cx| {
-                                                    this.set_language(language, window, cx);
-                                                });
-                                            }),
-                                    )
-                                })
-                            }),
+    fn show_top_bar(&mut self, ui: &mut Ui<'_>) {
+        let bar = ui.row().w_fill().px(8).py(4).gap(4).items_center();
+        bar.children(|ui| {
+            let name = match &self.database {
+                Some(database) => database.name(),
+                None => "Litable".into(),
+            };
+            let button = ui.button(name).ghost().small().icon(IconName::Database);
+            let button = button.icon_end(IconName::ChevronDown).response();
+            self.show_database_menu(ui, &button);
+            ui.spacer();
+            if let Some(database) = &self.database {
+                let locked = database.read_only();
+                let remote = database.remote().is_some();
+                let query = ui.button(tr!("workspace.query")).ghost().small();
+                let query = query.icon(IconName::Plus);
+                if query.tooltip(tr!("workspace.new_query")).clicked() {
+                    self.new_query_here();
+                }
+                self.show_refresh_menu(ui, remote);
+                let (label, hint, icon) = if locked {
+                    (
+                        tr!("workspace.read_only"),
+                        tr!("workspace.allow_changes"),
+                        IconName::Lock,
                     )
-                    .child(
-                        Button::new("theme")
-                            .ghost()
-                            .small()
-                            .icon(if dark { IconName::Sun } else { IconName::Moon })
-                            .tooltip(if dark {
-                                tr!("workspace.light_theme")
-                            } else {
-                                tr!("workspace.dark_theme")
-                            })
-                            .on_click(move |_, window, cx| {
-                                set_dark(!dark, Some(window), cx);
-                                Settings::update(cx, |settings| settings.dark = Some(!dark));
-                            }),
-                    ),
-            )
-    }
-
-    fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
-        let recent = cx.global::<Settings>().recent.clone();
-        let recent_d1 = cx.global::<Settings>().d1.clone();
-        v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .child(
-                v_flex()
-                    .w(px(440.))
-                    .gap_4()
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child(tr!("workspace.welcome")),
+                } else {
+                    (
+                        tr!("workspace.writable"),
+                        tr!("workspace.block_changes"),
+                        IconName::Unlock,
                     )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(muted)
-                            .child(tr!("workspace.welcome_hint")),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("welcome-open")
-                                    .primary()
-                                    .icon(IconName::FolderOpen)
-                                    .label(tr!("workspace.open"))
-                                    .loading(self.opening)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.prompt_open(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("welcome-create")
-                                    .outline()
-                                    .icon(gpui_kit::assets::IconName::DatabasePlus)
-                                    .label(tr!("workspace.create"))
-                                    .disabled(self.opening)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.prompt_create(window, cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        h_flex().child(
-                            Button::new("welcome-d1")
-                                .outline()
-                                .icon(gpui_kit::assets::IconName::Cloud)
-                                .label(tr!("d1.connect"))
-                                .disabled(self.opening)
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.prompt_d1(window, cx)),
-                                ),
-                        ),
-                    )
-                    .when(!recent.is_empty() || !recent_d1.is_empty(), |this| {
-                        this.child(
-                            v_flex()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(muted)
-                                        .child(tr!("workspace.recent")),
-                                )
-                                .children(recent.into_iter().map(|path| {
-                                    let label = path.display().to_string();
-                                    Button::new(SharedString::from(format!("recent-{label}")))
-                                        .ghost()
-                                        .small()
-                                        .w_full()
-                                        .justify_start()
-                                        .child(
-                                            h_flex()
-                                                .w_full()
-                                                .gap_2()
-                                                .child(div().flex_none().child(file_name(&path)))
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .truncate()
-                                                        .text_color(muted)
-                                                        .child(folder(&path)),
-                                                ),
-                                        )
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.open_path(path.clone(), window, cx);
-                                        }))
-                                }))
-                                .children(recent_d1.into_iter().map(|address| {
-                                    let id = format!("recent-d1-{}", address.name);
-                                    Button::new(SharedString::from(id))
-                                        .ghost()
-                                        .small()
-                                        .w_full()
-                                        .justify_start()
-                                        .child(
-                                            h_flex()
-                                                .w_full()
-                                                .gap_2()
-                                                .child(
-                                                    div().flex_none().child(address.name.clone()),
-                                                )
-                                                .child(
-                                                    div().text_color(muted).child("Cloudflare D1"),
-                                                ),
-                                        )
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.open_d1(address.clone(), window, cx);
-                                        }))
-                                })),
-                        )
-                    }),
-            )
-            .into_any_element()
-    }
-
-    fn render_tabs(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let ids: Vec<_> = self.tabs.iter().map(|tab| tab.id).collect();
-        // Only the layout tells whether the tabs fit, so the menu that lists
-        // them follows one frame later. It takes some room from the tabs.
-        let overflows = |scroll: &ScrollHandle| scroll.max_offset().x > px(0.);
-        let has_menu = overflows(&self.tab_scroll);
-        cx.on_next_frame(window, move |this, _, cx| {
-            if overflows(&this.tab_scroll) != has_menu {
-                this.tab_scroll.scroll_to_item(this.active);
-                cx.notify();
+                };
+                let lock = ui.button(label).small().icon(icon).tooltip(hint);
+                if lock.when(!locked, cpui::Element::ghost).clicked() {
+                    self.toggle_read_only();
+                }
+            }
+            let language = icon_button(ui, IconName::Globe, tr!("language.choose")).response();
+            let mut chosen = None;
+            ui.dropdown_menu(&language).children(|ui| {
+                for language in Language::ALL {
+                    let item = ui.menu_item(language.name());
+                    if item.checked(language == i18n::current()).clicked() {
+                        chosen = Some(language);
+                    }
+                }
+            });
+            if let Some(language) = chosen {
+                self.set_language(language);
+                ui.set_locale(locale(language));
+            }
+            let dark = ui.theme().is_dark();
+            let (icon, hint) = if dark {
+                (IconName::Sun, tr!("workspace.light_theme"))
+            } else {
+                (IconName::Moon, tr!("workspace.dark_theme"))
+            };
+            if icon_button(ui, icon, hint).clicked() {
+                ui.set_appearance(appearance(Some(!dark)));
+                self.shared
+                    .settings
+                    .update(|settings| settings.dark = Some(!dark));
             }
         });
-        TabBar::new("workspace-tabs")
-            .small()
-            .track_scroll(&self.tab_scroll)
-            .menu(has_menu)
-            .children(self.tabs.iter().map(|tab| {
-                let id = tab.id;
-                Tab::new()
-                    .label(tab.title.clone())
-                    .prefix(Icon::new(tab.icon).small().ml_2())
-                    .suffix(
-                        Button::new(("close-tab", id))
-                            .ghost()
-                            .xsmall()
-                            .mr_1()
-                            .icon(IconName::Close)
-                            .tooltip(tr!("workspace.close_tab"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.close_tab(id, window, cx);
-                            })),
-                    )
-            }))
-            .selected_index(self.active)
-            .on_click(cx.listener(move |this, ix: &usize, window, cx| {
-                let position = ids
-                    .get(*ix)
-                    .and_then(|id| this.tabs.iter().position(|tab| tab.id == *id));
-                // The tab bar itself scrolls to a clicked tab.
-                if let Some(ix) = position {
-                    this.select_tab(ix, window, cx);
-                }
-            }))
     }
 
-    fn render_active(&self, cx: &mut Context<Self>) -> AnyElement {
-        match self.tabs.get(self.active).map(|tab| &tab.view) {
-            Some(TabView::Table(table)) => table.clone().into_any_element(),
-            Some(TabView::Query(query)) => query.clone().into_any_element(),
-            Some(TabView::Definition(editor)) => Editor::new(editor)
-                .readonly(true)
-                .bordered(false)
-                .h(gpui_kit::relative(1.))
-                .aria_label(tr!("common.object_sql"))
-                .into_any_element(),
-            None => v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(tr!("workspace.pick_table"))
-                .child(
-                    Button::new("empty-new-query")
-                        .outline()
-                        .small()
-                        .icon(IconName::Plus)
-                        .label(tr!("workspace.new_query"))
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.new_query_here(window, cx)),
-                        ),
-                )
-                .into_any_element(),
+    fn show_database_menu(&mut self, ui: &mut Ui<'_>, button: &cpui::Response) {
+        let mut path = None;
+        let mut address = None;
+        ui.dropdown_menu(button).children(|ui| {
+            if ui
+                .menu_item(tr!("workspace.open"))
+                .action(Command::OpenDatabase)
+                .clicked()
+            {
+                self.prompt_open(ui);
+            }
+            if ui
+                .menu_item(tr!("workspace.create"))
+                .action(Command::NewDatabase)
+                .clicked()
+            {
+                self.prompt_create(ui);
+            }
+            if ui.menu_item(tr!("d1.connect")).clicked() {
+                self.prompt_d1();
+            }
+            let current = self.database.as_ref();
+            let current_path = current.and_then(|database| database.path());
+            let current_d1 = current.and_then(|database| database.remote());
+            let settings = &self.shared.settings;
+            let recent = settings
+                .recent
+                .iter()
+                .filter(|path| Some(path.as_path()) != current_path);
+            let recent_d1 = settings
+                .d1
+                .iter()
+                .filter(|address| Some(*address) != current_d1.map(|remote| &remote.address));
+            let mut first = true;
+            let mut heading = |ui: &mut Ui<'_>| {
+                if std::mem::take(&mut first) {
+                    ui.menu_separator();
+                    ui.menu_label(tr!("workspace.recent"));
+                }
+            };
+            for recent in recent {
+                heading(ui);
+                let label = format!("{}  {}", file_name(recent), folder(recent));
+                if ui.menu_item(label).clicked() {
+                    path = Some(recent.clone());
+                }
+            }
+            for recent in recent_d1 {
+                heading(ui);
+                let label = format!("{}  Cloudflare D1", recent.name);
+                if ui.menu_item(label).clicked() {
+                    address = Some(recent.clone());
+                }
+            }
+        });
+        if let Some(path) = path {
+            self.open_path(path);
+        }
+        if let Some(address) = address {
+            self.open_d1(address);
         }
     }
 
-    fn render_database(
-        &self,
-        database: &Database,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let schema = self.schema.borrow();
-        let count = |kind| schema.of_kind(kind).count() as u64;
-        let counts = format!(
-            "{}, {}",
-            tr_count!("workspace.tables", count(ObjectKind::Table)),
-            tr_count!("workspace.views", count(ObjectKind::View)),
-        );
-        drop(schema);
-        v_flex()
-            .size_full()
-            .child(
-                div().flex_1().min_h_0().child(
-                    h_resizable("sidebar-and-content")
-                        .child(
-                            resizable_panel()
-                                .size(px(240.))
-                                .size_range(px(160.)..px(500.))
-                                .child(
-                                    div().size_full().bg(cx.theme().sidebar).child(
-                                        List::new(&self.sidebar)
-                                            .search_placeholder(tr!("sidebar.search")),
-                                    ),
-                                ),
-                        )
-                        .child(
-                            resizable_panel().child(
-                                v_flex()
-                                    .size_full()
-                                    .when(!self.tabs.is_empty(), |this| {
-                                        this.child(self.render_tabs(window, cx))
-                                    })
-                                    .child(div().flex_1().min_h_0().child(self.render_active(cx))),
-                            ),
-                        ),
-                ),
-            )
-            .child(
-                StatusBar::new()
-                    .left(div().truncate().child(database.location()))
-                    .right(counts)
-                    .when_some(self.file_size, |this, size| {
-                        this.right(format_bytes(size))
-                            .right(format!("SQLite {}", rusqlite::version()))
-                    }),
-            )
-            .into_any_element()
+    fn show_refresh_menu(&mut self, ui: &mut Ui<'_>, remote: bool) {
+        let current = self.refresh.as_ref().map(|refresh| refresh.seconds);
+        let hint = tr!("refresh.automatically");
+        let button = match current {
+            Some(seconds) => ui
+                .button(tr!("unit.seconds", value = seconds))
+                .small()
+                .icon(IconName::Timer)
+                .tooltip(hint),
+            None => icon_button(ui, IconName::Timer, hint),
+        };
+        let button = button.response();
+        let mut chosen = None;
+        ui.dropdown_menu(&button).children(|ui| {
+            ui.menu_label(tr!("refresh.automatically"));
+            for seconds in std::iter::once(None).chain(REFRESH_INTERVALS.map(Some)) {
+                let label = match seconds {
+                    Some(seconds) => tr!("refresh.every", count = seconds),
+                    None => tr!("refresh.off"),
+                };
+                let item = ui.menu_item(label).checked(seconds == current);
+                if item.clicked() {
+                    chosen = Some(seconds);
+                }
+            }
+            if remote {
+                ui.menu_separator();
+                ui.menu_label(tr!("refresh.billed"));
+            }
+        });
+        if let Some(seconds) = chosen {
+            self.set_auto_refresh(seconds);
+        }
+    }
+
+    fn show_welcome(&mut self, ui: &mut Ui<'_>) {
+        let opening = self.opening.is_some();
+        ui.column().fill().center().children(|ui| {
+            ui.column().w(440).gap(16).children(|ui| {
+                ui.heading(tr!("workspace.welcome"));
+                ui.text(tr!("workspace.welcome_hint"))
+                    .w_fill()
+                    .text_sm()
+                    .muted();
+                ui.row().gap(8).children(|ui| {
+                    let open = ui.button(tr!("workspace.open")).primary();
+                    let open = open.icon(IconName::FolderOpen).loading(opening);
+                    if open.clicked() {
+                        self.prompt_open(ui);
+                    }
+                    let create = ui.button(tr!("workspace.create")).outline();
+                    let create = create.icon(IconName::FilePlus).disabled(opening);
+                    if create.clicked() {
+                        self.prompt_create(ui);
+                    }
+                });
+                let connect = ui.button(tr!("d1.connect")).outline();
+                let connect = connect.icon(IconName::Cloud).disabled(opening);
+                if connect.clicked() {
+                    self.prompt_d1();
+                }
+                self.show_recent(ui);
+            });
+        });
+    }
+
+    fn show_recent(&mut self, ui: &mut Ui<'_>) {
+        let Settings { recent, d1, .. } = &self.shared.settings;
+        if recent.is_empty() && d1.is_empty() {
+            return;
+        }
+        let mut path = None;
+        let mut address = None;
+        ui.column().w_fill().gap(2).children(|ui| {
+            ui.text(tr!("workspace.recent")).text_sm().muted();
+            // Nothing is ever selected here.
+            let mut selected = usize::MAX;
+            for (ix, recent) in recent.iter().enumerate() {
+                let item = ui.sidebar_item(&mut selected, ix, file_name(recent));
+                if item.badge(folder(recent)).clicked() {
+                    path = Some(recent.clone());
+                }
+            }
+            for (ix, recent) in d1.iter().enumerate() {
+                let item = ui.sidebar_item(&mut selected, 1000 + ix, &recent.name);
+                if item.badge("Cloudflare D1").clicked() {
+                    address = Some(recent.clone());
+                }
+            }
+        });
+        if let Some(path) = path {
+            self.open_path(path);
+        }
+        if let Some(address) = address {
+            self.open_d1(address);
+        }
+    }
+
+    fn show_tabs(&mut self, ui: &mut Ui<'_>) {
+        let titles: Vec<_> = self
+            .tabs
+            .iter()
+            .map(|tab| (tab.id, tab.title.as_str()))
+            .collect();
+        let before = self.tabs[self.active].id;
+        let mut selected = before;
+        let mut closed = None;
+        ui.row().w_fill().items_center().children(|ui| {
+            // The bar takes what is left; the menu keeps its place.
+            ui.column().w_fill().children(|ui| {
+                ui.tabs(&mut selected, &titles)
+                    .line()
+                    .closable(&mut closed)
+                    .aria_label(tr!("workspace.tabs"));
+            });
+            if titles.len() > 1 {
+                let list = icon_button(ui, IconName::ChevronDown, tr!("workspace.tabs"));
+                let list = list.response();
+                ui.dropdown_menu(&list).children(|ui| {
+                    for (id, title) in &titles {
+                        if ui.menu_item(title).checked(*id == before).clicked() {
+                            selected = *id;
+                        }
+                    }
+                });
+            }
+        });
+        if selected != before
+            && let Some(ix) = self.tabs.iter().position(|tab| tab.id == selected)
+        {
+            self.activate(ix);
+        }
+        if let Some(id) = closed {
+            self.close_tab(id);
+        }
+    }
+
+    fn show_active(&mut self, ui: &mut Ui<'_>) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            let mut query = false;
+            ui.column().fill().center().gap(12).children(|ui| {
+                ui.text(tr!("workspace.pick_table")).text_sm().muted();
+                let button = ui.button(tr!("workspace.new_query")).outline().small();
+                query = button.icon(IconName::Plus).clicked();
+            });
+            if query {
+                self.new_query_here();
+            }
+            return;
+        };
+        let Self { schema, shared, .. } = self;
+        ui.key(tab.id, |ui| {
+            ui.column().fill().children(|ui| match &mut tab.view {
+                TabView::Table(table) => table.show(ui, shared),
+                TabView::Query(query) => query.show(ui, schema, shared),
+                TabView::Definition(sql) => sql_view(ui, sql),
+            });
+        });
+    }
+
+    fn show_database(&mut self, ui: &mut Ui<'_>) {
+        ui.column().fill().children(|ui| {
+            let mut width = self.sidebar_width;
+            let mut opened = None;
+            let split = ui.resizable(&mut width).min(160).max(500).min_rest(400);
+            let split = split.first(|ui| {
+                ui.column().fill().bg_surface().children(|ui| {
+                    opened = self.sidebar.show(ui, &self.schema);
+                });
+            });
+            split.second(|ui| {
+                if !self.tabs.is_empty() {
+                    self.show_tabs(ui);
+                }
+                self.show_active(ui);
+            });
+            self.sidebar_width = width;
+            if let Some(object) = opened {
+                self.open_object(object);
+            }
+        });
+        ui.separator();
+        self.show_status_bar(ui);
+    }
+
+    fn show_status_bar(&self, ui: &mut Ui<'_>) {
+        let Some(database) = &self.database else {
+            return;
+        };
+        let count = |kind| self.schema.of_kind(kind).count() as u64;
+        let bar = ui.row().w_fill().px(12).py(4).gap(16).items_center();
+        bar.children(|ui| {
+            ui.text(database.location())
+                .text_size(12)
+                .muted()
+                .truncate();
+            ui.spacer();
+            ui.text(format_args!(
+                "{}, {}",
+                tr_count!("workspace.tables", count(ObjectKind::Table)),
+                tr_count!("workspace.views", count(ObjectKind::View)),
+            ))
+            .text_size(12)
+            .muted();
+            if let Some(size) = self.file_size {
+                ui.text(format_bytes(size)).text_size(12).muted();
+                ui.text(format_args!("SQLite {}", rusqlite::version()))
+                    .text_size(12)
+                    .muted();
+            }
+        });
     }
 }
 
-fn confirm_busy(
-    title: String,
-    window: &mut Window,
-    cx: &mut App,
-    proceed: impl Fn(&mut Window, &mut App) + 'static,
-) {
-    let proceed = std::rc::Rc::new(proceed);
-    window.open_alert_dialog(cx, move |alert, _, _| {
-        let proceed = proceed.clone();
-        alert
-            .title(title.clone())
-            .description(tr!("workspace.close_busy"))
-            .confirm()
-            .cancel_text(tr!("common.cancel"))
-            .ok_text(tr!("common.close"))
-            .ok_variant(ButtonVariant::Danger)
-            .on_ok(move |_, window, cx| {
-                proceed(window, cx);
-                true
-            })
-    });
+/// `None` follows the system.
+pub fn appearance(dark: Option<bool>) -> Appearance {
+    match dark {
+        Some(true) => Appearance::Dark,
+        Some(false) => Appearance::Light,
+        None => Appearance::System,
+    }
 }
 
-pub fn set_dark(dark: bool, window: Option<&mut Window>, cx: &mut App) {
-    let mode = if dark {
-        ThemeMode::Dark
-    } else {
-        ThemeMode::Light
-    };
-    Theme::change(mode, window, cx);
-    // The default dark theme makes column headers almost unreadable.
-    let theme = Theme::global_mut(cx);
-    theme.table_head_foreground = theme.muted_foreground;
+/// For the texts that come with CPUI, which it has in a few languages only.
+pub fn locale(language: Language) -> cpui::Locale {
+    cpui::Locale::for_language(language.code()).unwrap_or_else(cpui::Locale::en)
 }
 
-impl Render for Workspace {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = match self.database.clone() {
-            Some(database) => self.render_database(&database, window, cx),
-            None => self.render_welcome(cx),
-        };
-        v_flex()
-            .id("workspace")
-            .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .track_focus(&self.focus_handle)
-            .on_action(
-                cx.listener(|this, _: &OpenDatabase, window, cx| this.prompt_open(window, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &NewDatabase, window, cx| this.prompt_create(window, cx)),
-            )
-            .on_action(cx.listener(|this, _: &ConnectD1, window, cx| this.prompt_d1(window, cx)))
-            .on_action(
-                cx.listener(|this, _: &NewQuery, window, cx| this.new_query_here(window, cx)),
-            )
-            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
-                if let Some(id) = this.tabs.get(this.active).map(|tab| tab.id) {
-                    this.close_tab(id, window, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &NextTab, window, cx| this.step_tab(1, window, cx)))
-            .on_action(
-                cx.listener(|this, _: &PreviousTab, window, cx| this.step_tab(-1, window, cx)),
-            )
-            .on_action(cx.listener(|this, _: &Refresh, window, cx| this.refresh(window, cx)))
-            .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().drop_target))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                if let Some(path) = paths.paths().first() {
-                    this.open_path(path.clone(), window, cx);
-                }
-            }))
-            .child(self.render_title_bar(cx))
-            .child(div().flex_1().min_h_0().child(content))
+impl cpui::App for Workspace {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.shared.waker = ui.waker();
+        self.poll(ui);
+        self.shared.has_dialog = self.dialog.is_some();
+        self.handle_commands(ui);
+        self.handle_file_dialogs(ui);
+        ui.column().fill().children(|ui| {
+            self.show_top_bar(ui);
+            ui.separator();
+            match self.database {
+                Some(_) => self.show_database(ui),
+                None => self.show_welcome(ui),
+            }
+        });
+        if ui.files_hovering() {
+            let accent = ui.theme().accent;
+            ui.overlay(cpui::Place::Fill)
+                .ring(2, accent)
+                .children(|_| {});
+        }
+        if std::mem::take(&mut self.title_changed)
+            && let Some(database) = &self.database
+        {
+            ui.set_title(format_args!("{} — Litable", database.name()));
+        }
+        self.show_dialog(ui);
+        self.handle_requests(ui);
+        self.shared.show_notices(ui);
+    }
+
+    fn close_requested(&mut self, _: Window) -> bool {
+        self.remember_drafts();
+        if !self.has_busy_query() {
+            return true;
+        }
+        let title = tr!("workspace.close_title", name = "Litable");
+        self.confirm_busy(title, Action::Quit);
+        self.shared.waker.wake();
+        false
     }
 }
 
@@ -1262,55 +1131,87 @@ impl Workspace {
         self.database.as_ref()
     }
 
-    pub fn selected_object(&self, cx: &App) -> Option<String> {
-        let sidebar = self.sidebar.read(cx);
-        let object = sidebar.delegate().object(sidebar.selected_index()?)?;
-        Some(object.name.clone())
+    pub fn settings(&self) -> &Settings {
+        &self.shared.settings
+    }
+
+    pub fn selected_object(&self) -> Option<&str> {
+        self.sidebar.selected()
     }
 
     pub fn auto_refresh(&self) -> Option<u64> {
-        self.auto_refresh
+        self.refresh.as_ref().map(|refresh| refresh.seconds)
     }
 
-    pub fn is_opening(&self) -> bool {
-        self.opening
+    pub fn active_title(&self) -> &str {
+        &self.tabs[self.active].title
     }
 
-    pub fn tab_titles(&self) -> Vec<String> {
-        self.tabs.iter().map(|tab| tab.title.to_string()).collect()
+    /// Ends the pause between two automatic refreshes.
+    pub fn end_pause(&mut self) {
+        if let Some(AutoRefresh { step, .. }) = &mut self.refresh {
+            assert!(matches!(step, Step::Wait(_)));
+            *step = Step::Wait(Instant::now());
+        }
     }
 
-    pub fn active_title(&self) -> String {
-        self.tabs[self.active].title.to_string()
+    pub fn has_dialog(&self) -> bool {
+        self.dialog.is_some()
     }
 
-    /// The titles of the tabs that are not cut off by the tab bar.
-    pub fn visible_tab_titles(&self) -> Vec<String> {
-        let bar = self.tab_scroll.bounds();
-        let scrolled = self.tab_scroll.offset().x;
-        let visible = |ix: usize| {
-            self.tab_scroll.bounds_for_item(ix).is_some_and(|tab| {
-                tab.left() + scrolled >= bar.left() - px(1.)
-                    && tab.right() + scrolled <= bar.right() + px(1.)
+    /// Whether anything still runs in the background.
+    pub fn is_working(&self) -> bool {
+        let step = self.refresh.as_ref().map(|refresh| &refresh.step);
+        self.opening.is_some()
+            || self.schema_job.is_some()
+            || self.applying.is_some()
+            || self.exporting.is_some()
+            || step.is_some_and(|step| match step {
+                Step::Wait(until) => *until <= Instant::now(),
+                _ => true,
             })
-        };
-        let titles = self.tab_titles().into_iter().enumerate();
-        titles
-            .filter_map(|(ix, title)| visible(ix).then_some(title))
-            .collect()
+            || self.tabs.iter().any(|tab| match &tab.view {
+                TabView::Table(table) => table.is_busy(),
+                TabView::Query(query) => query.is_running(),
+                TabView::Definition(_) => false,
+            })
     }
 
-    pub fn active_table(&self) -> Option<Entity<TableTab>> {
-        match &self.tabs.get(self.active)?.view {
-            TabView::Table(table) => Some(table.clone()),
+    /// Answers the save dialog.
+    pub fn save_export(&mut self, path: PathBuf) {
+        assert!(self.export.is_some());
+        self.export_to(path);
+    }
+
+    pub fn tab_titles(&self) -> Vec<&str> {
+        self.tabs.iter().map(|tab| tab.title.as_str()).collect()
+    }
+
+    pub fn active_table(&mut self) -> Option<&mut TableTab> {
+        match &mut self.tabs.get_mut(self.active)?.view {
+            TabView::Table(table) => Some(table),
             _ => None,
         }
     }
 
-    pub fn active_query(&self) -> Option<Entity<QueryTab>> {
-        match &self.tabs.get(self.active)?.view {
-            TabView::Query(query) => Some(query.clone()),
+    pub fn active_query(&mut self) -> Option<&mut QueryTab> {
+        match &mut self.tabs.get_mut(self.active)?.view {
+            TabView::Query(query) => Some(query),
             _ => None,
+        }
+    }
+
+    pub fn export_active(&mut self, format: export::Format) {
+        let Self {
+            tabs,
+            active,
+            shared,
+            ..
+        } = self;
+        match &tabs[*active].view {
+            TabView::Table(table) => table.export(format, shared),
+            TabView::Query(query) => query.export(format, shared),
+            TabView::Definition(_) => unreachable!(),
         }
     }
 }

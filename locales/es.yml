@@ -39,6 +39,7 @@ error.generated_column: "La columna «%{name}» es generada, así que no se pued
 error.run_before_export: "Vuelve a ejecutar esta consulta antes de exportar"
 error.busy_open: "Hay una consulta en ejecución o una transacción abierta. Termínala antes de abrir otra base de datos"
 error.busy_mode: "Hay una consulta en ejecución o una transacción abierta. Termínala antes de cambiar el modo"
+error.file_dialog: "El sistema no pudo mostrar el diálogo de archivos"
 
 # Automatic refresh
 refresh.automatically: "Actualizar automáticamente"
@@ -140,7 +141,6 @@ table.delete_warning: "Las filas eliminadas no se pueden recuperar."
 table.delete: "Eliminar"
 
 # Table structure
-structure.label: "Estructura de columnas"
 structure.column: "Columna"
 structure.type: "Tipo"
 structure.required: "Obligatorio"
@@ -178,7 +178,6 @@ query.truncated: "Primeras %{count} filas (exporta para obtenerlas todas)"
 
 # Workspace
 workspace.open: "Abrir base de datos…"
-workspace.open_button: "Abrir"
 workspace.create: "Nueva base de datos…"
 workspace.recent: "Recientes"
 workspace.new_query: "Nueva consulta"
@@ -192,7 +191,7 @@ workspace.light_theme: "Tema claro"
 workspace.dark_theme: "Tema oscuro"
 workspace.welcome: "Abre una base de datos SQLite o D1"
 workspace.welcome_hint: "Arrastra aquí un archivo .db, .sqlite o .sqlite3, o elige uno de tu equipo. Para D1, conéctate a Cloudflare."
-workspace.close_tab: "Cerrar pestaña"
+workspace.tabs: "Pestañas abiertas"
 workspace.pick_table: "Elige una tabla a la izquierda o escribe tu propia consulta"
 workspace.close_title: "¿Cerrar «%{name}»?"
 workspace.close_busy: "Las consultas en ejecución se detendrán y los cambios de una transacción sin confirmar se revertirán."

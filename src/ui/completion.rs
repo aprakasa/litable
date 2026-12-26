@@ -1,19 +1,5 @@
 //! Completion for the SQL editor: tables, columns and keywords.
 
-use std::{cell::RefCell, rc::Rc};
-
-use gpui_kit::{
-    App, Result, Task, Window,
-    component::{
-        RopeExt as _,
-        input::{CompletionProvider, Rope},
-    },
-};
-use lsp_types::{
-    CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit,
-    TextEdit,
-};
-
 use crate::db::{schema::Schema, value::quote_identifier};
 
 const MAX_ITEMS: usize = 50;
@@ -79,60 +65,15 @@ const KEYWORDS: &[&str] = &[
     "WITH",
 ];
 
-/// The schema is shared with the workspace, so it is always up to date.
-pub type SharedSchema = Rc<RefCell<Schema>>;
-
-pub struct SqlCompletion {
-    schema: SharedSchema,
-}
-
-impl SqlCompletion {
-    pub fn new(schema: SharedSchema) -> Self {
-        Self { schema }
-    }
-}
-
-impl CompletionProvider for SqlCompletion {
-    fn completions(
-        &self,
-        text: &Rope,
-        offset: usize,
-        _: CompletionContext,
-        _: &mut Window,
-        _: &mut App,
-    ) -> Task<Result<CompletionResponse>> {
-        let sql = text.to_string();
-        let (start, suggestions) = suggest(&self.schema.borrow(), &sql, offset);
-        let range = lsp_types::Range::new(
-            text.offset_to_position(start),
-            text.offset_to_position(offset),
-        );
-        let items = suggestions
-            .into_iter()
-            .map(|(label, insert, kind)| CompletionItem {
-                label,
-                kind: Some(kind),
-                text_edit: Some(CompletionTextEdit::Edit(TextEdit::new(range, insert))),
-                ..Default::default()
-            })
-            .collect();
-        Task::ready(Ok(CompletionResponse::Array(items)))
-    }
-
-    fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
-        let mut chars = new_text.chars();
-        matches!((chars.next(), chars.next()), (Some(ch), None) if is_word(ch) || ch == '.')
-    }
-}
-
-fn is_word(ch: char) -> bool {
+pub fn is_word(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 
-type Suggestion = (String, String, CompletionItemKind);
+/// The name to show, and the text to insert.
+pub type Suggestion = (String, String);
 
 /// Where the word being typed starts, and the suggestions to replace it.
-fn suggest(schema: &Schema, sql: &str, offset: usize) -> (usize, Vec<Suggestion>) {
+pub fn suggest(schema: &Schema, sql: &str, offset: usize) -> (usize, Vec<Suggestion>) {
     let before = &sql[..offset];
     let start = before
         .char_indices()
@@ -151,11 +92,7 @@ fn suggest(schema: &Schema, sql: &str, offset: usize) -> (usize, Vec<Suggestion>
             .unwrap_or_default()
         {
             if column.to_lowercase().starts_with(&word) {
-                items.push((
-                    column.clone(),
-                    identifier(column),
-                    CompletionItemKind::FIELD,
-                ));
+                items.push((column.clone(), identifier(column)));
             }
         }
         return (start, items);
@@ -166,7 +103,7 @@ fn suggest(schema: &Schema, sql: &str, offset: usize) -> (usize, Vec<Suggestion>
 
     for (table, _) in &schema.columns {
         if table.to_lowercase().starts_with(&word) {
-            items.push((table.clone(), identifier(table), CompletionItemKind::CLASS));
+            items.push((table.clone(), identifier(table)));
         }
     }
     // Only columns of tables mentioned in this query.
@@ -179,21 +116,13 @@ fn suggest(schema: &Schema, sql: &str, offset: usize) -> (usize, Vec<Suggestion>
             if column.to_lowercase().starts_with(&word)
                 && !items.iter().any(|(label, ..)| label == column)
             {
-                items.push((
-                    column.clone(),
-                    identifier(column),
-                    CompletionItemKind::FIELD,
-                ));
+                items.push((column.clone(), identifier(column)));
             }
         }
     }
     for keyword in KEYWORDS {
         if keyword.to_lowercase().starts_with(&word) {
-            items.push((
-                keyword.to_string(),
-                keyword.to_string(),
-                CompletionItemKind::KEYWORD,
-            ));
+            items.push((keyword.to_string(), keyword.to_string()));
         }
     }
     items.truncate(MAX_ITEMS);

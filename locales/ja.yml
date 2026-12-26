@@ -39,6 +39,7 @@ error.generated_column: "列「%{name}」は生成列のため編集できませ
 error.run_before_export: "エクスポートする前に、このクエリをもう一度実行してください"
 error.busy_open: "クエリが実行中か、トランザクションが開いています。終了してから別のデータベースを開いてください"
 error.busy_mode: "クエリが実行中か、トランザクションが開いています。終了してからモードを変更してください"
+error.file_dialog: "ファイルダイアログを表示できませんでした"
 
 # Automatic refresh
 refresh.automatically: "自動更新"
@@ -140,7 +141,6 @@ table.delete_warning: "削除した行は元に戻せません。"
 table.delete: "削除"
 
 # Table structure
-structure.label: "列の構造"
 structure.column: "列"
 structure.type: "型"
 structure.required: "必須"
@@ -178,7 +178,6 @@ query.truncated: "最初の %{count} 行（すべて取得するにはエクス�
 
 # Workspace
 workspace.open: "データベースを開く…"
-workspace.open_button: "開く"
 workspace.create: "新しいデータベース…"
 workspace.recent: "最近使ったもの"
 workspace.new_query: "新しいクエリ"
@@ -192,7 +191,7 @@ workspace.light_theme: "ライトテーマ"
 workspace.dark_theme: "ダークテーマ"
 workspace.welcome: "SQLite または D1 データベースを開く"
 workspace.welcome_hint: ".db、.sqlite、.sqlite3 ファイルをここにドロップするか、コンピューターから選んでください。D1 の場合は Cloudflare に接続してください。"
-workspace.close_tab: "タブを閉じる"
+workspace.tabs: "開いているタブ"
 workspace.pick_table: "左側でテーブルを選ぶか、クエリを書いてください"
 workspace.close_title: "「%{name}」を閉じますか？"
 workspace.close_busy: "実行中のクエリは停止され、コミットしていないトランザクションの変更は取り消されます。"

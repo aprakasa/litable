@@ -100,9 +100,6 @@ mod state {
 
     pub fn set_current(language: Language) {
         *CURRENT.write().unwrap() = language;
-        // Menus and other parts that come with the component library. It falls
-        // back to English for languages it does not have.
-        gpui_kit::component::set_locale(language.code());
     }
 }
 

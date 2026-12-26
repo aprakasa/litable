@@ -1,5 +1,6 @@
 pub mod completion;
 pub mod d1_dialog;
+pub mod dialog;
 pub mod edit_dialog;
 pub mod grid;
 pub mod insert_dialog;
@@ -12,44 +13,43 @@ pub mod workspace;
 #[cfg(test)]
 mod tests;
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::mpsc,
+};
 
 use anyhow::Result;
-use gpui_kit::{
-    App, AppContext as _, KeyBinding, Task, Window,
-    assets::IconName as Lucide,
-    component::{WindowExt as _, notification::Notification},
-};
+use cpui::{IconName, Key, Keymap, Shortcut, Ui, Waker};
 
 use crate::db::{
     CancelToken, Database, Session,
-    export::{self, Format, Source},
+    export::{Format, Source},
+    schema::ObjectKind,
 };
-use crate::i18n::tr_count;
+use crate::settings::Settings;
+use dialog::Dialog;
 
-gpui_kit::actions!(
-    litable,
-    [
-        OpenDatabase,
-        NewDatabase,
-        ConnectD1,
-        NewQuery,
-        CloseTab,
-        NextTab,
-        PreviousTab,
-        Refresh,
-        RunStatement,
-        RunAll,
-        CopyCell,
-        CopyRow,
-        EditCell,
-        DeleteRow,
-        ToggleRowPanel,
-    ]
-);
-
-pub const TABLE_CONTEXT: &str = "TableTab";
-pub const QUERY_CONTEXT: &str = "QueryTab";
+cpui::actions! {
+    /// What the shortcuts do that work anywhere in the window.
+    pub enum Command {
+        /// Opens a file.
+        OpenDatabase = "open-database",
+        /// Creates a file.
+        NewDatabase = "new-database",
+        /// Opens a query tab.
+        NewQuery = "new-query",
+        /// Closes the active tab.
+        CloseTab = "close-tab",
+        /// Goes to the next tab.
+        NextTab = "next-tab",
+        /// Goes to the previous tab.
+        PreviousTab = "previous-tab",
+        /// Reads everything again.
+        Refresh = "refresh",
+        /// Shows or hides the row panel.
+        ToggleRowPanel = "toggle-row-panel",
+    }
+}
 
 /// How the shortcut for running a query or saving a cell is written.
 pub const SECONDARY_ENTER: &str = if cfg!(target_os = "macos") {
@@ -58,144 +58,163 @@ pub const SECONDARY_ENTER: &str = if cfg!(target_os = "macos") {
     "Ctrl+Enter"
 };
 
-/// A shortcut with Cmd on macOS and Ctrl elsewhere.
-#[cfg(target_os = "macos")]
-macro_rules! secondary {
-    ($key:literal) => {
-        concat!("cmd-", $key)
+pub fn keymap() -> Keymap {
+    Keymap::new()
+        .bind("mod-o", Command::OpenDatabase)
+        .bind("mod-shift-n", Command::NewDatabase)
+        .bind("mod-t", Command::NewQuery)
+        .bind("mod-w", Command::CloseTab)
+        .bind("ctrl-tab", Command::NextTab)
+        .bind("ctrl-shift-tab", Command::PreviousTab)
+        .bind("f5", Command::Refresh)
+        .bind("mod-i", Command::ToggleRowPanel)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Submit {
+    One,
+    /// With Shift, for the whole script.
+    All,
+}
+
+/// Takes Ctrl+Enter. A text area would add a line and claim the shortcut, so this
+/// has to be called before the text area is declared.
+pub fn take_submit(ui: &mut Ui<'_>) -> Option<Submit> {
+    let one = Shortcut::command(Key::Enter);
+    let pressed = |shortcut| ui.input().shortcuts.contains(&shortcut);
+    let submit = if pressed(one) {
+        Submit::One
+    } else if pressed(one.shift()) {
+        Submit::All
+    } else {
+        return None;
     };
-}
-#[cfg(not(target_os = "macos"))]
-macro_rules! secondary {
-    ($key:literal) => {
-        concat!("ctrl-", $key)
-    };
+    ui.take_key(Key::Enter).then_some(submit)
 }
 
-pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new(secondary!("o"), OpenDatabase, None),
-        KeyBinding::new(secondary!("shift-n"), NewDatabase, None),
-        KeyBinding::new(secondary!("t"), NewQuery, None),
-        KeyBinding::new(secondary!("w"), CloseTab, None),
-        KeyBinding::new("ctrl-tab", NextTab, None),
-        KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
-        KeyBinding::new("f5", Refresh, None),
-        KeyBinding::new(secondary!("enter"), RunStatement, Some(QUERY_CONTEXT)),
-        KeyBinding::new(secondary!("shift-enter"), RunAll, Some(QUERY_CONTEXT)),
-        // The editor has its own meaning for Enter; a context as deep as the
-        // editor lets the run commands win.
-        KeyBinding::new(secondary!("enter"), RunStatement, Some("QueryTab > Input")),
-        KeyBinding::new(secondary!("shift-enter"), RunAll, Some("QueryTab > Input")),
-        KeyBinding::new(secondary!("c"), CopyCell, Some("DataTable")),
-        KeyBinding::new(secondary!("shift-c"), CopyRow, Some("DataTable")),
-        KeyBinding::new("enter", EditCell, Some("TableTab > DataTable")),
-        KeyBinding::new("f2", EditCell, Some("TableTab > DataTable")),
-        KeyBinding::new("delete", DeleteRow, Some("TableTab > DataTable")),
-        KeyBinding::new(secondary!("i"), ToggleRowPanel, Some(TABLE_CONTEXT)),
-        KeyBinding::new(secondary!("i"), ToggleRowPanel, Some(QUERY_CONTEXT)),
-    ]);
-}
+/// Work on a background thread. Its result is picked up by the next frame.
+pub struct Job<T>(mpsc::Receiver<T>);
 
-gpui_kit::assets::icon_assets!(
-    ExtraIcons,
-    [
-        Cloud,
-        Database,
-        DatabasePlus,
-        Download,
-        Funnel,
-        Key,
-        Languages,
-        Lock,
-        LockOpen,
-        RotateCcwClock,
-        Table2,
-        Timer,
-        Trash,
-        Zap,
-    ]
-);
-
-/// The component library's icons plus the ones only this app uses.
-pub struct Assets;
-
-impl gpui_kit::AssetSource for Assets {
-    fn load(&self, path: &str) -> Result<Option<std::borrow::Cow<'static, [u8]>>> {
-        if let Some(bytes) = ExtraIcons.load(path)? {
-            return Ok(Some(bytes));
+impl<T> Job<T> {
+    /// Takes the result out of `slot` once it is there.
+    pub fn poll(slot: &mut Option<Self>) -> Option<T> {
+        match slot.as_ref()?.0.try_recv() {
+            Ok(value) => {
+                *slot = None;
+                Some(value)
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                *slot = None;
+                None
+            }
         }
-        gpui_kit::assets::Assets.load(path)
-    }
-
-    fn list(&self, path: &str) -> Result<Vec<gpui_kit::SharedString>> {
-        let mut paths = gpui_kit::assets::Assets.list(path)?;
-        paths.extend(ExtraIcons.list(path)?);
-        paths.sort();
-        paths.dedup();
-        Ok(paths)
     }
 }
 
-pub fn object_icon(kind: crate::db::schema::ObjectKind) -> Lucide {
-    use crate::db::schema::ObjectKind;
+/// What a tab or dialog asks of the workspace. Handled after the frame is built.
+pub enum Request {
+    Dialog(Box<Dialog>),
+    /// This tab changed the data or the schema.
+    DataChanged(u64),
+    Export(Box<Export>),
+}
+
+/// An export that waits for a file location.
+pub struct Export {
+    pub source: Source,
+    pub format: Format,
+    /// Runs on the background thread and provides the session.
+    pub run: ExportRun,
+}
+
+pub type ExportRun =
+    Box<dyn FnOnce(&dyn Fn(&Session) -> Result<u64>) -> Result<u64> + Send + 'static>;
+
+/// What every part of the interface can reach.
+pub struct Shared {
+    pub settings: Settings,
+    pub waker: Waker,
+    pub requests: Vec<Request>,
+    /// While a dialog is open, it gets the keys.
+    pub has_dialog: bool,
+    notices: Vec<(String, bool)>,
+}
+
+impl Shared {
+    pub fn new(settings: Settings) -> Self {
+        Self {
+            settings,
+            waker: Waker::new(|| {}),
+            requests: vec![],
+            has_dialog: false,
+            notices: vec![],
+        }
+    }
+
+    pub fn run<T: Send + 'static>(&self, work: impl FnOnce() -> T + Send + 'static) -> Job<T> {
+        let (sender, receiver) = mpsc::channel();
+        if cfg!(test) {
+            // Tests keep the settings of each test on its own thread.
+            _ = sender.send(work());
+        } else {
+            let waker = self.waker.clone();
+            std::thread::spawn(move || {
+                _ = sender.send(work());
+                waker.wake();
+            });
+        }
+        Job(receiver)
+    }
+
+    pub fn error(&mut self, error: &anyhow::Error) {
+        self.notices.push((crate::db::message(error), true));
+    }
+
+    pub fn success(&mut self, message: String) {
+        self.notices.push((message, false));
+    }
+
+    pub fn show_notices(&mut self, ui: &mut Ui<'_>) {
+        for (message, failed) in self.notices.drain(..) {
+            if failed {
+                ui.toast(message).danger().persistent();
+            } else {
+                ui.toast(message).success();
+            }
+        }
+    }
+}
+
+/// Shows SQL that cannot be edited.
+pub fn sql_view(ui: &mut Ui<'_>, sql: &mut String) {
+    ui.column().fill().px(8).py(6).children(|ui| {
+        ui.textarea(sql)
+            .h_fill()
+            .mono()
+            .no_wrap()
+            .unframed()
+            .read_only()
+            .aria_label(crate::i18n::tr!("common.object_sql"));
+    });
+}
+
+pub fn object_icon(kind: ObjectKind) -> IconName {
     match kind {
-        ObjectKind::Table => Lucide::Table2,
-        ObjectKind::View => Lucide::Eye,
-        ObjectKind::Index => Lucide::Key,
-        ObjectKind::Trigger => Lucide::Zap,
+        ObjectKind::Table => IconName::Table,
+        ObjectKind::View => IconName::Eye,
+        ObjectKind::Index => IconName::Key,
+        ObjectKind::Trigger => IconName::Zap,
     }
 }
 
-pub fn notify_error(error: &anyhow::Error, window: &mut Window, cx: &mut App) {
-    window.push_notification(
-        Notification::error(crate::db::message(error)).autohide(false),
-        cx,
-    );
-}
-
-/// Asks for a file location, then exports on a background thread.
-///
-/// `run` is called on the background thread and provides the session.
-pub fn export_with_prompt(
-    database: &Database,
-    source: Source,
-    format: Format,
-    run: impl FnOnce(&dyn Fn(&Session) -> Result<u64>) -> Result<u64> + Send + 'static,
-    window: &mut Window,
-    cx: &mut App,
-) -> Task<()> {
-    let directory = database
-        .path()
-        .and_then(Path::parent)
-        .map(PathBuf::from)
+/// Where a file dialog starts: next to the open database.
+pub fn start_directory(database: Option<&Database>) -> PathBuf {
+    database
+        .and_then(|database| database.path()?.parent())
+        .map(Path::to_path_buf)
         .or_else(dirs::document_dir)
-        .unwrap_or_default();
-    let name = format!("{}.{}", file_name(&source.table), format.extension());
-    let prompt = cx.prompt_for_new_path(&directory, Some(&name));
-    window.spawn(cx, async move |cx| {
-        let path = match prompt.await {
-            Ok(Ok(Some(path))) => path,
-            Ok(Err(error)) => {
-                _ = cx.update(|window, cx| notify_error(&error, window, cx));
-                return;
-            }
-            _ => return,
-        };
-        let result = cx
-            .background_spawn({
-                let path = path.clone();
-                async move { run(&|session| export::export(session, &source, format, &path)) }
-            })
-            .await;
-        _ = cx.update(|window, cx| match result {
-            Ok(count) => {
-                let message = tr_count!("export.done", count, path = path.display());
-                window.push_notification(Notification::success(message), cx);
-            }
-            Err(error) => notify_error(&error, window, cx),
-        });
-    })
+        .unwrap_or_default()
 }
 
 /// Runs `work` with a read session that can be cancelled.
@@ -210,7 +229,7 @@ pub fn with_reader<R>(
 }
 
 /// Replaces characters that are not allowed in file names.
-fn file_name(name: &str) -> String {
+pub fn file_name(name: &str) -> String {
     name.chars()
         .map(|ch| {
             if ch.is_control() || "<>:\"/\\|?*".contains(ch) {

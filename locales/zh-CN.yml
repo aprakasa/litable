@@ -39,6 +39,7 @@ error.generated_column: "列“%{name}”是生成列，无法编辑"
 error.run_before_export: "导出前请重新运行此查询"
 error.busy_open: "仍有查询正在运行或事务未结束。请先完成，再打开其他数据库"
 error.busy_mode: "仍有查询正在运行或事务未结束。请先完成，再切换模式"
+error.file_dialog: "系统无法显示文件对话框"
 
 # Automatic refresh
 refresh.automatically: "自动刷新"
@@ -140,7 +141,6 @@ table.delete_warning: "删除的行无法恢复。"
 table.delete: "删除"
 
 # Table structure
-structure.label: "列结构"
 structure.column: "列"
 structure.type: "类型"
 structure.required: "必填"
@@ -178,7 +178,6 @@ query.truncated: "前 %{count} 行（导出可获取全部）"
 
 # Workspace
 workspace.open: "打开数据库…"
-workspace.open_button: "打开"
 workspace.create: "新建数据库…"
 workspace.recent: "最近打开"
 workspace.new_query: "新建查询"
@@ -192,7 +191,7 @@ workspace.light_theme: "浅色主题"
 workspace.dark_theme: "深色主题"
 workspace.welcome: "打开 SQLite 或 D1 数据库"
 workspace.welcome_hint: "将 .db、.sqlite 或 .sqlite3 文件拖放到此处，或从电脑中选择。如需使用 D1，请连接 Cloudflare。"
-workspace.close_tab: "关闭标签页"
+workspace.tabs: "打开的标签页"
 workspace.pick_table: "在左侧选择一个表，或编写自己的查询"
 workspace.close_title: "关闭“%{name}”？"
 workspace.close_busy: "正在运行的查询将被停止，未提交事务中的更改将被回滚。"
