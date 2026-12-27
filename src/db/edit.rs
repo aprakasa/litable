@@ -1,4 +1,4 @@
-//! Changes to a single row. Every change can be shown as SQL before it
+//! Changes to the rows of a table. Every change can be shown as SQL before it
 //! runs.
 
 use anyhow::{Context as _, Result, ensure};
