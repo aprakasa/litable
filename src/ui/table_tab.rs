@@ -459,7 +459,7 @@ impl TableTab {
             action: Action::Apply {
                 tab: self.id,
                 database: self.database.clone(),
-                edit,
+                edit: Box::new(edit),
             },
         };
         shared

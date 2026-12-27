@@ -32,7 +32,7 @@ pub enum Action {
     Apply {
         tab: u64,
         database: Database,
-        edit: Edit,
+        edit: Box<Edit>,
     },
     Run {
         tab: u64,
