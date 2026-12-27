@@ -845,3 +845,32 @@ fn a_long_folder_leaves_room_for_the_name() {
     assert_eq!(shorten_start("/home/ana", 9), "/home/ana");
     assert_eq!(shorten_start("/home/ana/données", 8), "…données");
 }
+
+#[test]
+fn clears_the_recent_databases() {
+    let mut harness = Harness::new();
+    let path = harness.temp.path();
+    harness.press("mod-w");
+    assert_eq!(harness.workspace().settings().recent, [path.clone()]);
+    harness.button("Clear recent");
+    assert!(harness.workspace().settings().recent.is_empty());
+    assert!(harness.window.all(Role::Button).iter().all(|button| {
+        let name = button.name().unwrap_or_default();
+        name != "Clear recent"
+    }));
+    assert!(path.exists());
+}
+
+#[test]
+fn clears_the_recent_databases_from_the_menu_and_keeps_the_d1_account() {
+    let mut harness = Harness::new();
+    let _server = FakeCloudflare::start(D1_DATA);
+    open_d1(&mut harness);
+    harness.button("shop");
+    harness.click(Role::MenuItem, "Clear recent");
+    let settings = harness.workspace().settings();
+    assert!(settings.recent.is_empty() && settings.d1.is_empty());
+    assert_eq!(settings.d1_account().unwrap(), ACCOUNT);
+    assert!(crate::secrets::load(ACCOUNT).unwrap().is_some());
+    assert!(harness.workspace().database().is_some());
+}

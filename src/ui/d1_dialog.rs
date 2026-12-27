@@ -40,11 +40,7 @@ pub struct D1Dialog {
 
 impl D1Dialog {
     pub fn new(shared: &Shared) -> Self {
-        let saved_account = shared
-            .settings
-            .d1
-            .first()
-            .map(|address| address.account.clone());
+        let saved_account = shared.settings.d1_account().cloned();
         Self {
             account: saved_account.clone().unwrap_or_default(),
             token: String::new(),

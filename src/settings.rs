@@ -15,6 +15,8 @@ pub struct Settings {
     pub recent: Vec<PathBuf>,
     /// Recent Cloudflare D1 databases. Their tokens are kept elsewhere.
     pub d1: Vec<Address>,
+    /// The account of the newest D1 database before the list was cleared.
+    d1_account: Option<String>,
     /// Newest query first.
     pub history: Vec<String>,
     /// `None` follows the system theme.
@@ -84,8 +86,22 @@ impl Settings {
         self.d1.truncate(MAX_RECENT);
     }
 
+    /// The last account used. Its token stays saved until the user forgets it.
+    pub fn d1_account(&self) -> Option<&String> {
+        let newest = self.d1.first().map(|address| &address.account);
+        newest.or(self.d1_account.as_ref())
+    }
+
     pub fn forget_d1_account(&mut self, account: &str) {
         self.d1.retain(|other| other.account != account);
+        self.d1_account.take_if(|other| other == account);
+    }
+
+    /// Empties the list of databases, but neither the files nor the saved token.
+    pub fn clear_recent(&mut self) {
+        self.d1_account = self.d1_account().cloned();
+        self.recent.clear();
+        self.d1.clear();
     }
 
     pub fn remember_query(&mut self, sql: &str) {
@@ -144,6 +160,26 @@ mod tests {
         assert_eq!(settings.d1, [address("a", "1"), address("b", "2")]);
         settings.forget_d1_account("a");
         assert_eq!(settings.d1, [address("b", "2")]);
+    }
+
+    #[test]
+    fn clearing_the_list_keeps_the_d1_account() {
+        let mut settings = Settings::default();
+        settings.remember_database(Path::new("a.db"));
+        settings.remember_d1(&Address {
+            account: "a".into(),
+            id: "1".into(),
+            name: "shop".into(),
+        });
+        settings.remember_query("SELECT 1");
+        for _ in 0..2 {
+            settings.clear_recent();
+            assert!(settings.recent.is_empty() && settings.d1.is_empty());
+            assert_eq!(settings.d1_account().unwrap(), "a");
+        }
+        assert_eq!(settings.history, ["SELECT 1"]);
+        settings.forget_d1_account("a");
+        assert_eq!(settings.d1_account(), None);
     }
 
     #[test]

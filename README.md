@@ -111,6 +111,9 @@ Settings and query history are stored in `litable/settings.json` inside the
 configuration directory of your system: `%APPDATA%` on Windows,
 `~/Library/Application Support` on macOS and `~/.config` on Linux.
 
+**Clear recent**, in the database menu and on the start screen, empties the list of
+recent databases. The databases themselves and a saved API token are kept.
+
 Litable makes no network connections, except to Cloudflare when you open a D1
 database.
 

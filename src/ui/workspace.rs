@@ -845,6 +845,7 @@ impl Workspace {
     fn show_database_menu(&mut self, ui: &mut Ui<'_>, button: &cpui::Response) {
         let mut path = None;
         let mut address = None;
+        let mut clear = false;
         ui.dropdown_menu(button).children(|ui| {
             if ui
                 .menu_item(tr!("workspace.open"))
@@ -900,6 +901,10 @@ impl Workspace {
                     address = Some(recent.clone());
                 }
             }
+            if !first {
+                ui.menu_separator();
+                clear = ui.menu_item(tr!("workspace.clear_recent")).clicked();
+            }
         });
         if let Some(path) = path {
             self.open_path(path);
@@ -907,6 +912,13 @@ impl Workspace {
         if let Some(address) = address {
             self.open_d1(address);
         }
+        if clear {
+            self.clear_recent();
+        }
+    }
+
+    fn clear_recent(&mut self) {
+        self.shared.settings.update(Settings::clear_recent);
     }
 
     fn show_refresh_menu(&mut self, ui: &mut Ui<'_>, remote: bool) {
@@ -981,8 +993,14 @@ impl Workspace {
         }
         let mut path = None;
         let mut address = None;
+        let mut clear = false;
         ui.column().w_fill().gap(2).children(|ui| {
-            ui.text(tr!("workspace.recent")).text_sm().muted();
+            ui.row().w_fill().items_center().children(|ui| {
+                ui.text(tr!("workspace.recent")).text_sm().muted();
+                ui.spacer();
+                let button = ui.button(tr!("workspace.clear_recent")).ghost().small();
+                clear = button.clicked();
+            });
             // Nothing is ever selected here.
             let mut selected = usize::MAX;
             for (ix, recent) in recent.iter().enumerate() {
@@ -1007,6 +1025,9 @@ impl Workspace {
         }
         if let Some(address) = address {
             self.open_d1(address);
+        }
+        if clear {
+            self.clear_recent();
         }
     }
 
