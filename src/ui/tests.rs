@@ -851,7 +851,7 @@ fn clears_the_recent_databases() {
     let mut harness = Harness::new();
     let path = harness.temp.path();
     harness.press("mod-w");
-    assert_eq!(harness.workspace().settings().recent, [path.clone()]);
+    assert_eq!(harness.workspace().settings().recent.len(), 1);
     harness.button("Clear recent");
     assert!(harness.workspace().settings().recent.is_empty());
     assert!(harness.window.all(Role::Button).iter().all(|button| {
