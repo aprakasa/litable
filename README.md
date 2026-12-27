@@ -5,14 +5,16 @@
 A fast, native viewer and editor for **SQLite** files and **Cloudflare D1**
 databases, on Windows, macOS and Linux. Litable is written in Rust with
 [CPUI](https://cpui.io), so there is no browser engine inside and no graphics card
-is needed. SQLite itself is built in, and nothing else needs to be installed.
+is needed. It is a single program of about 12 MB with SQLite built in, and nothing
+else needs to be installed.
 
-![Litable showing a table of products](docs/screenshot.png)
+![Litable showing a table of products, half in the light and half in the dark theme](docs/screenshot.webp)
 
 ## Features
 
 - **Open SQLite files and D1 databases** with the same table browser, editor and
-  queries. [What is different for D1](#cloudflare-d1)
+  queries, including the [local D1 databases](#local-d1) of `wrangler dev`.
+  [What is different for D1](#cloudflare-d1)
 - **Browse** tables and views page by page, sort by any column, search every
   column at once, or write your own `WHERE` filter.
 - **Edit** cells, add rows, and delete one row or several. The exact SQL is shown
@@ -31,8 +33,9 @@ is needed. SQLite itself is built in, and nothing else needs to be installed.
 - **Follow changes** made by other programs with an automatic refresh, off by
   default.
 - **Inspect** columns, indexes, foreign keys and the SQL behind every object.
-- Light and dark themes, in **English**, **Indonesian**, **Spanish**,
-  **French**, **Brazilian Portuguese**, **Simplified Chinese** and **Japanese**.
+- Light and dark themes that can follow the system.
+- In **English**, **Indonesian**, **Spanish**, **French**, **Brazilian Portuguese**,
+  **Simplified Chinese** and **Japanese**.
 
 ## Install
 
@@ -61,6 +64,19 @@ command line:
 ```sh
 litable shop.db
 ```
+
+### Editing
+
+Double-click a cell to change it. The buttons above the table add a row and delete
+the selected ones, and a right-click offers what can be done with a cell. If a
+column is a foreign key, that includes going to the row it points at.
+
+To create a table, choose **New table…** from the **+** above the list of tables.
+Its columns are changed under **Structure**. Litable offers what SQLite can do in
+one statement; the type of a column that exists cannot be changed that way.
+
+Click **Editable** at the top to lock the database, so nothing can change by
+accident.
 
 ### CSV files
 
@@ -93,10 +109,9 @@ databases.
 
 A D1 database opens read-only, even if the token allows more: Litable then only
 sends statements that read. Click **Read only** to allow changes. Every edit shows
-its SQL first, and nothing is ever sent twice. If the
-connection breaks during a change, Litable tells you to check the data, because
-D1 may have made the change anyway. D1 has no transactions across queries, so
-`BEGIN` does not work there.
+its SQL first, and nothing is ever sent twice. If the connection breaks during a
+change, Litable tells you to check the data, because D1 may have made the change
+anyway. D1 has no transactions across queries, so `BEGIN` does not work there.
 
 Cloudflare bills by the number of rows a query reads, so that number is shown
 below every result, and large tables are only counted when you ask for it.
@@ -135,8 +150,8 @@ Litable.
 
 ### Settings and privacy
 
-Settings, saved queries and query history are stored in `litable/settings.json` inside the
-configuration directory of your system: `%APPDATA%` on Windows,
+Settings, saved queries and the query history are stored in `litable/settings.json`
+inside the configuration directory of your system: `%APPDATA%` on Windows,
 `~/Library/Application Support` on macOS and `~/.config` on Linux.
 
 **Clear recent**, in the database menu and on the start screen, empties the list of
@@ -162,6 +177,9 @@ cargo run --release
 
 ## Develop
 
+[AGENTS.md](AGENTS.md) has the rules for changing the code, for people and coding
+agents.
+
 ```sh
 cargo test
 cargo clippy --all-targets -- -D warnings
@@ -174,6 +192,7 @@ cargo deny check   # licenses and known vulnerabilities, needs cargo-deny
 | `src/db` | Everything that talks to SQLite and D1. No interface code, so it is tested directly. |
 | `src/ui` | The window, tabs and dialogs. `src/ui/tests.rs` operates the real window with clicks and keystrokes. |
 | `src/secrets.rs` | API tokens in the password store of the system. |
+| `src/updates.rs` | Asks GitHub for a new version, when the user wants that. |
 | `src/i18n.rs`, `locales` | Languages and their texts. |
 | `scripts`, `packaging` | Packages for each system. |
 
@@ -188,7 +207,7 @@ missing.
 **Commits** follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 
 **Release**: update `version` in `Cargo.toml`, commit, then push a tag such as
-`v0.2.0`. GitHub Actions then runs every check on Windows, macOS and Linux, builds
+`v0.4.0`. GitHub Actions then runs every check on Windows, macOS and Linux, builds
 the packages, and publishes the release if all of that succeeds. Nothing runs on
 other pushes or on pull requests. To check a branch, run the CI workflow by hand;
 the Release workflow, run by hand, builds the packages without publishing them.
