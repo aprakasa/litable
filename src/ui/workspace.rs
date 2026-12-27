@@ -57,9 +57,12 @@ fn recent_name(settings: &Settings, path: &Path) -> String {
 }
 
 fn folder(path: &Path) -> String {
-    path.parent()
-        .map(|folder| folder.display().to_string())
-        .unwrap_or_default()
+    // The files of a local D1 database are deep inside its project.
+    let folder = match local_d1::project(path) {
+        project if project == path => path.parent().unwrap_or(path),
+        project => project,
+    };
+    folder.display().to_string()
 }
 
 enum TabView {
@@ -1278,7 +1281,7 @@ impl Workspace {
                 let room = 50_usize.saturating_sub(name.chars().count()).max(16);
                 let item = ui.sidebar_item(&mut selected, ix, name);
                 let item = item.badge(shorten_start(&folder, room));
-                if item.tooltip(recent.display()).clicked() {
+                if item.tooltip(breakable(recent)).clicked() {
                     path = Some(recent.clone());
                 }
             }
@@ -1442,6 +1445,23 @@ fn menu_choice(ui: &mut Ui<'_>, label: impl Display, current: bool) -> bool {
     let item = ui.menu_item(label);
     item.when(current, |item| item.icon(IconName::Check))
         .clicked()
+}
+
+/// A path that can go over several lines, after each folder and within long names.
+pub fn breakable(path: &Path) -> String {
+    const LONGEST: usize = 32;
+    const BREAK: char = '\u{200b}';
+    let mut text = String::new();
+    let mut length = 0;
+    for ch in path.to_string_lossy().chars() {
+        text.push(ch);
+        length += 1;
+        if matches!(ch, '/' | '\\') || length == LONGEST {
+            text.push(BREAK);
+            length = 0;
+        }
+    }
+    text
 }
 
 /// Leaves out the start of a long text: the end of a path says the most.

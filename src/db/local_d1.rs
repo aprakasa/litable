@@ -84,7 +84,7 @@ pub fn name_of(path: &Path) -> Option<String> {
 }
 
 /// The folder around a tool's own hidden folder, or the path itself.
-fn project(path: &Path) -> &Path {
+pub fn project(path: &Path) -> &Path {
     path.ancestors()
         .find(|folder| {
             let name = folder.file_name();

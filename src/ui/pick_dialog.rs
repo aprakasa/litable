@@ -2,8 +2,11 @@
 
 use cpui::{IconName, Ui};
 
-use super::dialog::{Outcome, close_button};
-use crate::db::local_d1::LocalD1;
+use super::{
+    dialog::{Outcome, close_button},
+    workspace::shorten_start,
+};
+use crate::db::local_d1::{self, LocalD1};
 use crate::i18n::tr;
 
 pub struct PickDialog {
@@ -13,16 +16,23 @@ pub struct PickDialog {
 impl PickDialog {
     pub fn show(&self, ui: &mut Ui<'_>) -> Option<Outcome> {
         let mut chosen = None;
-        let height = (self.databases.len() as f32 * 52.).min(320.);
+        let height = (self.databases.len() as f32 * 56.).min(320.);
         ui.scroll().w_fill().h(height).gap(4).children(|ui| {
             for database in &self.databases {
                 ui.key(&database.path, |ui| {
                     ui.column().w_fill().children(|ui| {
                         let name = display_name(database);
                         let button = ui.button(name).ghost().icon(IconName::Database);
-                        if button.tooltip(database.path.display()).clicked() {
+                        if button.clicked() {
                             chosen = Some(database.clone());
                         }
+                        let project = local_d1::project(&database.path).display().to_string();
+                        ui.row().w_fill().px(16).children(|ui| {
+                            ui.text(shorten_start(&project, 64))
+                                .text_size(12)
+                                .muted()
+                                .truncate();
+                        });
                     });
                 });
             }

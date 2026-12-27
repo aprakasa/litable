@@ -841,9 +841,17 @@ fn a_dialog_keeps_the_database_open() {
 
 #[test]
 fn a_long_folder_leaves_room_for_the_name() {
-    use super::workspace::shorten_start;
+    use super::workspace::{breakable, shorten_start};
     assert_eq!(shorten_start("/home/ana", 9), "/home/ana");
     assert_eq!(shorten_start("/home/ana/données", 8), "…données");
+    let path = format!("/home/{}", "é".repeat(40));
+    let lines = breakable(path.as_ref());
+    assert_eq!(lines.replace('\u{200b}', ""), path);
+    let lengths: Vec<_> = lines
+        .split('\u{200b}')
+        .map(|it| it.chars().count())
+        .collect();
+    assert_eq!(lengths, [1, 5, 32, 8]);
 }
 
 #[test]
