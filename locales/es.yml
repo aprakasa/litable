@@ -183,6 +183,7 @@ query.truncated: "Primeras %{count} filas (exporta para obtenerlas todas)"
 # Workspace
 workspace.open: "Abrir base de datos…"
 workspace.create: "Nueva base de datos…"
+workspace.close_database: "Cerrar base de datos"
 workspace.recent: "Recientes"
 workspace.new_query: "Nueva consulta"
 workspace.query: "Consulta"

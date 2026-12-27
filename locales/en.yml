@@ -183,6 +183,7 @@ query.truncated: "First %{count} rows (export to get all of them)"
 # Workspace
 workspace.open: "Open database…"
 workspace.create: "New database…"
+workspace.close_database: "Close database"
 workspace.recent: "Recent"
 workspace.new_query: "New query"
 workspace.query: "Query"

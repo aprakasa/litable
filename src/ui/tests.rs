@@ -779,3 +779,62 @@ fn a_new_query_takes_the_number_of_a_closed_one() {
     }
     assert_eq!(open(&mut harness), "Query 1");
 }
+
+#[test]
+fn closes_the_database_after_its_last_tab() {
+    let mut harness = Harness::new();
+    harness.open_table("products");
+    harness.press("mod-w");
+    assert!(harness.workspace().tab_titles().is_empty());
+    assert!(harness.workspace().database().is_some());
+
+    harness.press("mod-w");
+    assert!(harness.workspace().database().is_none());
+    assert_eq!(harness.workspace().selected_object(), None);
+    // Nothing keeps the file open.
+    std::fs::remove_file(harness.temp.path()).unwrap();
+    // On the welcome screen there is nothing left to close.
+    harness.press("mod-w");
+    harness.press("mod-shift-w");
+    assert!(!harness.workspace().has_dialog());
+}
+
+#[test]
+fn closes_the_database_and_its_tabs_at_once() {
+    let mut harness = Harness::new();
+    harness.open_table("products");
+    harness.press("mod-t");
+    harness.run_query(
+        "BEGIN; DELETE FROM products WHERE id = 1;",
+        "mod-shift-enter",
+    );
+    harness.press("mod-shift-w");
+    assert!(harness.workspace().has_dialog(), "a transaction is open");
+    harness.key(Key::Escape);
+    assert_eq!(harness.workspace().tab_titles().len(), 2);
+
+    harness.press("mod-shift-w");
+    harness.button("Close");
+    assert!(harness.workspace().database().is_none());
+    assert!(harness.workspace().tab_titles().is_empty());
+    assert_eq!(harness.count("SELECT count(*) FROM products"), 3);
+
+    let path = harness.temp.path();
+    harness.workspace().open_path(path);
+    harness.settle();
+    harness.open_table("products");
+    assert_eq!(harness.cells(0).len(), 3);
+}
+
+#[test]
+fn a_dialog_keeps_the_database_open() {
+    let mut harness = Harness::new();
+    harness.open_table("products");
+    harness.select_cell(0, 1);
+    harness.key(Key::Enter);
+    assert!(harness.workspace().has_dialog());
+    harness.press("mod-w");
+    harness.press("mod-shift-w");
+    assert!(harness.workspace().has_dialog());
+    assert_eq!(harness.workspace().tab_titles().len(), 1);
+}

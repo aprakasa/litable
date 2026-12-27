@@ -183,6 +183,7 @@ query.truncated: "前 %{count} 行（导出可获取全部）"
 # Workspace
 workspace.open: "打开数据库…"
 workspace.create: "新建数据库…"
+workspace.close_database: "关闭数据库"
 workspace.recent: "最近打开"
 workspace.new_query: "新建查询"
 workspace.query: "查询"

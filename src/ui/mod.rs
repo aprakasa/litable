@@ -38,8 +38,10 @@ cpui::actions! {
         NewDatabase = "new-database",
         /// Opens a query tab.
         NewQuery = "new-query",
-        /// Closes the active tab.
+        /// Closes the active tab, or the database when no tab is left.
         CloseTab = "close-tab",
+        /// Closes the database and all its tabs.
+        CloseDatabase = "close-database",
         /// Goes to the next tab.
         NextTab = "next-tab",
         /// Goes to the previous tab.
@@ -64,6 +66,7 @@ pub fn keymap() -> Keymap {
         .bind("mod-shift-n", Command::NewDatabase)
         .bind("mod-t", Command::NewQuery)
         .bind("mod-w", Command::CloseTab)
+        .bind("mod-shift-w", Command::CloseDatabase)
         .bind("ctrl-tab", Command::NextTab)
         .bind("ctrl-shift-tab", Command::PreviousTab)
         .bind("f5", Command::Refresh)

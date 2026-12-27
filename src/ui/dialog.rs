@@ -34,6 +34,7 @@ pub enum Action {
         statements: Vec<String>,
     },
     CloseTab(u64),
+    CloseDatabase,
     Quit,
 }
 

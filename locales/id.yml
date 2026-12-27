@@ -183,6 +183,7 @@ query.truncated: "%{count} baris pertama (ekspor untuk mendapatkan semuanya)"
 # Workspace
 workspace.open: "Buka database…"
 workspace.create: "Buat database baru…"
+workspace.close_database: "Tutup database"
 workspace.recent: "Terakhir dibuka"
 workspace.new_query: "Query baru"
 workspace.query: "Query"

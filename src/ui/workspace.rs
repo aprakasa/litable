@@ -196,12 +196,38 @@ impl Workspace {
         }));
     }
 
-    fn opened(&mut self, database: Database, schema: Schema) {
+    /// Closes everything that belongs to the open database.
+    fn clear_tabs(&mut self) {
         self.remember_drafts();
         self.tabs.clear();
         self.active = 0;
         self.refresh = None;
         self.schema_job = None;
+        self.sidebar.clear_selection();
+        self.title_changed = true;
+    }
+
+    /// Goes back to the welcome screen, after asking if that would stop a query.
+    fn close_database(&mut self) {
+        let Some(database) = &self.database else {
+            return;
+        };
+        if self.has_busy_query() {
+            let title = tr!("workspace.close_title", name = database.name());
+            self.confirm_busy(title, Action::CloseDatabase);
+        } else {
+            self.remove_database();
+        }
+    }
+
+    fn remove_database(&mut self) {
+        self.clear_tabs();
+        self.database = None;
+        self.set_schema(Schema::default());
+    }
+
+    fn opened(&mut self, database: Database, schema: Schema) {
+        self.clear_tabs();
         self.shared.settings.update(|settings| {
             if let Some(path) = database.path() {
                 settings.remember_database(path);
@@ -210,9 +236,7 @@ impl Workspace {
                 settings.remember_d1(&remote.address);
             }
         });
-        self.title_changed = true;
         self.database = Some(database);
-        self.sidebar.clear_selection();
         self.set_schema(schema);
     }
 
@@ -616,10 +640,14 @@ impl Workspace {
         if ui.action(Command::NewQuery) {
             self.new_query_here();
         }
-        if ui.action(Command::CloseTab)
-            && let Some(id) = self.tabs.get(self.active).map(|tab| tab.id)
-        {
-            self.close_tab(id);
+        if ui.action(Command::CloseTab) {
+            match self.tabs.get(self.active).map(|tab| tab.id) {
+                Some(id) => self.close_tab(id),
+                None => self.close_database(),
+            }
+        }
+        if ui.action(Command::CloseDatabase) {
+            self.close_database();
         }
         if ui.action(Command::NextTab) {
             self.step_tab(1);
@@ -728,6 +756,7 @@ impl Workspace {
                 }
             }
             Outcome::Confirmed(Action::CloseTab(id)) => self.remove_tab(id),
+            Outcome::Confirmed(Action::CloseDatabase) => self.remove_database(),
             Outcome::Confirmed(Action::Quit) => ui.quit(),
         }
     }
@@ -833,6 +862,10 @@ impl Workspace {
             }
             if ui.menu_item(tr!("d1.connect")).clicked() {
                 self.prompt_d1();
+            }
+            if self.database.is_some() {
+                ui.menu_item(tr!("workspace.close_database"))
+                    .action(Command::CloseDatabase);
             }
             let current = self.database.as_ref();
             let current_path = current.and_then(|database| database.path());
@@ -1141,10 +1174,11 @@ impl cpui::App for Workspace {
                 .ring(2, accent)
                 .children(|_| {});
         }
-        if std::mem::take(&mut self.title_changed)
-            && let Some(database) = &self.database
-        {
-            ui.set_title(format_args!("{} — Litable", database.name()));
+        if std::mem::take(&mut self.title_changed) {
+            match &self.database {
+                Some(database) => ui.set_title(format_args!("{} — Litable", database.name())),
+                None => ui.set_title("Litable"),
+            }
         }
         self.show_dialog(ui);
         self.handle_requests(ui);

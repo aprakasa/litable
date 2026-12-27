@@ -92,7 +92,8 @@ Tables and their exports show the exact values.
 | --- | --- |
 | `Ctrl+O` | Open a database |
 | `Ctrl+T` | New query |
-| `Ctrl+W` | Close the tab |
+| `Ctrl+W` | Close the tab, or the database when no tab is open |
+| `Ctrl+Shift+W` | Close the database and all its tabs |
 | `Ctrl+Tab`, `Ctrl+Shift+Tab` | Next or previous tab |
 | `F5` | Refresh |
 | `Ctrl+Enter` | Run the selection or the statement at the cursor |
@@ -101,7 +102,8 @@ Tables and their exports show the exact values.
 | `Delete` | Delete the selected row |
 | `Ctrl+C` | Copy the selected cell |
 
-On macOS, use `Cmd` instead of `Ctrl`, except for switching tabs.
+On macOS, use `Cmd` instead of `Ctrl`, except for switching tabs. `Cmd+Q` quits
+Litable.
 
 ### Settings and privacy
 

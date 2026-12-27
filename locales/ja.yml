@@ -183,6 +183,7 @@ query.truncated: "最初の %{count} 行（すべて取得するにはエクス�
 # Workspace
 workspace.open: "データベースを開く…"
 workspace.create: "新しいデータベース…"
+workspace.close_database: "データベースを閉じる"
 workspace.recent: "最近使ったもの"
 workspace.new_query: "新しいクエリ"
 workspace.query: "クエリ"
