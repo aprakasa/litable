@@ -1,6 +1,7 @@
 //! The main window: sidebar, tabs and the life cycle of the open database.
 
 use std::{
+    fmt::Display,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -775,8 +776,7 @@ impl Workspace {
             let mut chosen = None;
             ui.dropdown_menu(&language).children(|ui| {
                 for language in Language::ALL {
-                    let item = ui.menu_item(language.name());
-                    if item.checked(language == i18n::current()).clicked() {
+                    if menu_choice(ui, language.name(), language == i18n::current()) {
                         chosen = Some(language);
                     }
                 }
@@ -785,19 +785,29 @@ impl Workspace {
                 self.set_language(language);
                 ui.set_locale(locale(language));
             }
-            let dark = ui.theme().is_dark();
-            let (icon, hint) = if dark {
-                (IconName::Sun, tr!("workspace.light_theme"))
-            } else {
-                (IconName::Moon, tr!("workspace.dark_theme"))
-            };
-            if icon_button(ui, icon, hint).clicked() {
-                ui.set_appearance(appearance(Some(!dark)));
-                self.shared
-                    .settings
-                    .update(|settings| settings.dark = Some(!dark));
+            self.show_theme_menu(ui);
+        });
+    }
+
+    fn show_theme_menu(&mut self, ui: &mut Ui<'_>) {
+        let current = self.shared.settings.dark;
+        let button = icon_button(ui, theme_icon(current), tr!("theme.choose")).response();
+        let mut chosen = None;
+        ui.dropdown_menu(&button).children(|ui| {
+            for (dark, label) in [
+                (None, tr!("theme.system")),
+                (Some(false), tr!("theme.light")),
+                (Some(true), tr!("theme.dark")),
+            ] {
+                if menu_choice(ui, label, dark == current) {
+                    chosen = Some(dark);
+                }
             }
         });
+        if let Some(dark) = chosen {
+            ui.set_appearance(appearance(dark));
+            self.shared.settings.update(|settings| settings.dark = dark);
+        }
     }
 
     fn show_database_menu(&mut self, ui: &mut Ui<'_>, button: &cpui::Response) {
@@ -883,8 +893,7 @@ impl Workspace {
                     Some(seconds) => tr!("refresh.every", count = seconds),
                     None => tr!("refresh.off"),
                 };
-                let item = ui.menu_item(label).checked(seconds == current);
-                if item.clicked() {
+                if menu_choice(ui, label, seconds == current) {
                     chosen = Some(seconds);
                 }
             }
@@ -983,7 +992,7 @@ impl Workspace {
                 let list = list.response();
                 ui.dropdown_menu(&list).children(|ui| {
                     for (id, title) in &titles {
-                        if ui.menu_item(title).checked(*id == before).clicked() {
+                        if menu_choice(ui, title, *id == before) {
                             selected = *id;
                         }
                     }
@@ -1083,6 +1092,23 @@ pub fn appearance(dark: Option<bool>) -> Appearance {
         Some(true) => Appearance::Dark,
         Some(false) => Appearance::Light,
         None => Appearance::System,
+    }
+}
+
+/// One of several choices in a menu. CPUI keeps a menu open after a click on an
+/// item with `checked`, so the current choice has the check as its icon.
+fn menu_choice(ui: &mut Ui<'_>, label: impl Display, current: bool) -> bool {
+    let item = ui.menu_item(label);
+    item.when(current, |item| item.icon(IconName::Check))
+        .clicked()
+}
+
+/// Shows which theme is chosen, not what it looks like at the moment.
+fn theme_icon(dark: Option<bool>) -> IconName {
+    match dark {
+        Some(true) => IconName::Moon,
+        Some(false) => IconName::Sun,
+        None => IconName::Monitor,
     }
 }
 

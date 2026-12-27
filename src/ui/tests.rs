@@ -476,11 +476,18 @@ fn copies_cells_and_rows() {
 #[test]
 fn remembers_the_theme_and_recent_databases() {
     let mut harness = Harness::new();
-    harness.button("Dark theme");
+    assert_eq!(harness.workspace().settings().dark, None);
+    for (name, dark) in [
+        ("Dark", Some(true)),
+        ("Light", Some(false)),
+        ("System", None),
+    ] {
+        harness.button("Theme");
+        harness.click(Role::MenuItem, name);
+        assert_eq!(harness.workspace().settings().dark, dark);
+    }
     let path = harness.temp.path();
-    let settings = harness.workspace().settings();
-    assert_eq!(settings.dark, Some(true));
-    assert_eq!(settings.recent, [path]);
+    assert_eq!(harness.workspace().settings().recent, [path]);
 }
 
 #[test]
@@ -749,7 +756,7 @@ fn scrolls_to_the_tab_that_is_shown() {
 
     // The menu lists every tab.
     harness.button("Open tabs");
-    harness.click(Role::MenuItemCheckBox, "Query 1");
+    harness.click(Role::MenuItem, "Query 1");
     assert_eq!(harness.workspace().active_title(), "Query 1");
 }
 
