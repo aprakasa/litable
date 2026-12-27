@@ -8,6 +8,7 @@ pub mod insert_dialog;
 pub mod pick_dialog;
 pub mod query_tab;
 pub mod row_panel;
+pub mod schema_dialog;
 pub mod sidebar;
 pub mod table_tab;
 pub mod workspace;

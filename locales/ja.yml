@@ -110,6 +110,7 @@ grid.delete_rows.other: "%{count} 行を削除…"
 # Row panel
 row_panel.empty: "行を選択すると内容が表示されます"
 row_panel.copy: "値をコピー"
+sidebar.add: "テーブルを追加"
 
 # Sidebar
 sidebar.search: "テーブルを検索…"
@@ -166,6 +167,27 @@ structure.indexes: "インデックス"
 structure.no_indexes: "インデックスはありません"
 structure.relations: "外部キー"
 structure.no_relations: "外部キーはありません"
+
+# Creating and changing tables
+schema.new_table: "新しいテーブル…"
+schema.create_title: "新しいテーブル"
+schema.create: "作成"
+schema.table_name: "テーブル名"
+schema.column_name: "カラム名"
+schema.another_column: "カラムを追加"
+schema.remove_column: "このカラムを外す"
+schema.add_column: "カラムを追加…"
+schema.add_title: "%{table} にカラムを追加"
+schema.rename_column: "カラム名を変更…"
+schema.delete_column: "カラムを削除…"
+schema.delete_column_title: "カラム「%{name}」を削除しますか？"
+schema.rename_table: "テーブル名を変更…"
+schema.delete_table: "テーブルを削除…"
+schema.delete_table_title: "テーブル「%{name}」を削除しますか？"
+schema.rename_title: "「%{name}」の名前を変更"
+schema.rename: "変更"
+schema.new_name: "新しい名前"
+schema.no_name: "テーブルとすべてのカラムの名前を入力してください"
 
 # Query tab
 query.run: "実行"

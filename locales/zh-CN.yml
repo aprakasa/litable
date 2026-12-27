@@ -110,6 +110,7 @@ grid.delete_rows.other: "删除 %{count} 行…"
 # Row panel
 row_panel.empty: "选择一行以查看其内容"
 row_panel.copy: "复制值"
+sidebar.add: "添加表"
 
 # Sidebar
 sidebar.search: "搜索表…"
@@ -166,6 +167,27 @@ structure.indexes: "索引"
 structure.no_indexes: "没有索引"
 structure.relations: "外键"
 structure.no_relations: "没有外键"
+
+# Creating and changing tables
+schema.new_table: "新建表…"
+schema.create_title: "新建表"
+schema.create: "创建"
+schema.table_name: "表名"
+schema.column_name: "列名"
+schema.another_column: "再加一列"
+schema.remove_column: "移除此列"
+schema.add_column: "添加列…"
+schema.add_title: "向 %{table} 添加列"
+schema.rename_column: "重命名列…"
+schema.delete_column: "删除列…"
+schema.delete_column_title: "删除列“%{name}”？"
+schema.rename_table: "重命名表…"
+schema.delete_table: "删除表…"
+schema.delete_table_title: "删除表“%{name}”？"
+schema.rename_title: "重命名“%{name}”"
+schema.rename: "重命名"
+schema.new_name: "新名称"
+schema.no_name: "请输入表名和每一列的名称"
 
 # Query tab
 query.run: "运行"

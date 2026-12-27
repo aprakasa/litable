@@ -110,6 +110,7 @@ grid.delete_rows.other: "Hapus %{count} baris…"
 # Row panel
 row_panel.empty: "Pilih baris untuk melihat isinya"
 row_panel.copy: "Salin nilai"
+sidebar.add: "Tambah tabel"
 
 # Sidebar
 sidebar.search: "Cari tabel…"
@@ -166,6 +167,27 @@ structure.indexes: "Indeks"
 structure.no_indexes: "Tidak ada indeks"
 structure.relations: "Relasi"
 structure.no_relations: "Tidak ada foreign key"
+
+# Creating and changing tables
+schema.new_table: "Tabel baru…"
+schema.create_title: "Tabel baru"
+schema.create: "Buat"
+schema.table_name: "Nama tabel"
+schema.column_name: "Nama kolom"
+schema.another_column: "Kolom lagi"
+schema.remove_column: "Buang kolom ini"
+schema.add_column: "Tambah kolom…"
+schema.add_title: "Tambah kolom ke %{table}"
+schema.rename_column: "Ganti nama kolom…"
+schema.delete_column: "Hapus kolom…"
+schema.delete_column_title: "Hapus kolom “%{name}”?"
+schema.rename_table: "Ganti nama tabel…"
+schema.delete_table: "Hapus tabel…"
+schema.delete_table_title: "Hapus tabel “%{name}”?"
+schema.rename_title: "Ganti nama “%{name}”"
+schema.rename: "Ganti nama"
+schema.new_name: "Nama baru"
+schema.no_name: "Isi nama tabel dan nama setiap kolom"
 
 # Query tab
 query.run: "Jalankan"

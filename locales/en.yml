@@ -110,6 +110,7 @@ grid.delete_rows.other: "Delete %{count} rows…"
 # Row panel
 row_panel.empty: "Select a row to see its contents"
 row_panel.copy: "Copy value"
+sidebar.add: "Add a table"
 
 # Sidebar
 sidebar.search: "Search tables…"
@@ -166,6 +167,27 @@ structure.indexes: "Indexes"
 structure.no_indexes: "No indexes"
 structure.relations: "Foreign keys"
 structure.no_relations: "No foreign keys"
+
+# Creating and changing tables
+schema.new_table: "New table…"
+schema.create_title: "New table"
+schema.create: "Create"
+schema.table_name: "Table name"
+schema.column_name: "Column name"
+schema.another_column: "Another column"
+schema.remove_column: "Remove this column"
+schema.add_column: "Add column…"
+schema.add_title: "Add a column to %{table}"
+schema.rename_column: "Rename column…"
+schema.delete_column: "Delete column…"
+schema.delete_column_title: "Delete column “%{name}”?"
+schema.rename_table: "Rename table…"
+schema.delete_table: "Delete table…"
+schema.delete_table_title: "Delete table “%{name}”?"
+schema.rename_title: "Rename “%{name}”"
+schema.rename: "Rename"
+schema.new_name: "New name"
+schema.no_name: "Enter a name for the table and for every column"
 
 # Query tab
 query.run: "Run"

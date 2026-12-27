@@ -1006,3 +1006,75 @@ fn opens_a_local_d1_database_from_a_project() {
     harness.button("Unnamed (ab…)");
     assert_eq!(harness.workspace().database().unwrap().name(), "ab.sqlite");
 }
+
+#[test]
+fn creates_a_table_with_the_form() {
+    let mut harness = Harness::new();
+    harness.button("Add a table");
+    harness.click(Role::MenuItem, "New table…");
+    // Names are needed.
+    harness.button("Create");
+    assert!(harness.workspace().has_dialog());
+    harness.fill(Role::TextInput, "Table name", "notes");
+    harness.button("Another column");
+    let columns = harness.window.all(Role::TextInput);
+    let columns = columns
+        .iter()
+        .filter(|input| input.name() == Some("Column name"));
+    let places: Vec<_> = columns.map(Element::rect).collect();
+    assert_eq!(places.len(), 3);
+    for (place, name) in places[1..].iter().zip(["body", "done"]) {
+        harness.window.click_at((place.x + 10., place.y + 10.));
+        harness.window.type_text(name);
+    }
+    harness.key(Key::Enter);
+    assert!(!harness.workspace().has_dialog());
+    assert_eq!(harness.table().name(), "notes");
+    let columns = harness.table().structure().column_texts(0);
+    assert_eq!(columns, ["id", "body", "done"]);
+}
+
+#[test]
+fn changes_a_table_in_its_structure() {
+    let mut harness = Harness::new();
+    harness.open_table("products");
+    harness.click(Role::RadioButton, "Structure");
+    harness.button("Add column…");
+    harness.window.type_text("note");
+    harness.key(Key::Enter);
+    let columns = |harness: &mut Harness| harness.table().structure().column_texts(0);
+    assert_eq!(columns(&mut harness), ["id", "name", "price", "note"]);
+
+    harness.click(Role::Label, "note");
+    harness.button("Rename column…");
+    harness.fill(Role::TextInput, "New name", "remark");
+    harness.key(Key::Enter);
+    assert_eq!(columns(&mut harness)[3], "remark");
+
+    harness.click(Role::Label, "remark");
+    harness.button("Delete column…");
+    harness.button("Delete");
+    assert_eq!(columns(&mut harness), ["id", "name", "price"]);
+
+    harness.button("Rename table…");
+    harness.fill(Role::TextInput, "New name", "goods");
+    harness.key(Key::Enter);
+    assert_eq!(harness.workspace().active_title(), "goods");
+    assert_eq!(harness.table().name(), "goods");
+    assert!(harness.table().error().is_none());
+    assert_eq!(harness.count("SELECT count(*) FROM goods"), 3);
+
+    harness.button("Delete table…");
+    harness.button("Delete");
+    assert!(harness.workspace().tab_titles().is_empty());
+    let left = "SELECT count(*) FROM sqlite_schema WHERE name = 'goods'";
+    assert_eq!(harness.count(left), 0);
+
+    // Nothing can be changed while the database is locked.
+    harness.open_table("empty");
+    harness.click(Role::RadioButton, "Structure");
+    harness.workspace().toggle_read_only();
+    harness.settle();
+    let buttons = harness.window.all(Role::Button);
+    assert!(!buttons.iter().any(|it| it.name() == Some("Add column…")));
+}

@@ -2,13 +2,18 @@
 
 use cpui::{IconName, Ui};
 
-use super::object_icon;
+use super::{object_icon, table_tab::icon_button};
 use crate::db::schema::{ObjectKind, Schema, SchemaObject};
 use crate::i18n::tr;
 
 enum Row {
     Header(ObjectKind, usize),
     Object(SchemaObject),
+}
+
+pub enum SidebarEvent {
+    Open(SchemaObject),
+    NewTable,
 }
 
 #[derive(Default)]
@@ -44,15 +49,31 @@ impl Sidebar {
         self.selected = None;
     }
 
-    /// Returns the object that was clicked.
-    pub fn show(&mut self, ui: &mut Ui<'_>, schema: &Schema) -> Option<SchemaObject> {
-        let search = ui.row().w_fill().p(8).children(|ui| {
-            ui.text_input(&mut self.query)
+    /// `writable` allows adding tables.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui<'_>,
+        schema: &Schema,
+        writable: bool,
+    ) -> Option<SidebarEvent> {
+        let mut event = None;
+        let search = ui.row().w_fill().p(8).gap(4).items_center().children(|ui| {
+            let changed = ui
+                .text_input(&mut self.query)
                 .placeholder(tr!("sidebar.search"))
                 .small()
                 .icon(IconName::Search)
                 .clearable()
-                .changed()
+                .changed();
+            let add = icon_button(ui, IconName::Plus, tr!("sidebar.add"));
+            let add = add.disabled(!writable).response();
+            ui.dropdown_menu(&add).children(|ui| {
+                let table = ui.menu_item(tr!("schema.new_table"));
+                if table.icon(IconName::Table).clicked() {
+                    event = Some(SidebarEvent::NewTable);
+                }
+            });
+            changed
         });
         if search {
             self.set_schema(schema);
@@ -66,7 +87,7 @@ impl Sidebar {
             ui.column().w_fill().p(16).items_center().children(|ui| {
                 ui.text(message).text_sm().muted();
             });
-            return None;
+            return event;
         }
         let mut opened = None;
         let Self { rows, selected, .. } = self;
@@ -97,7 +118,7 @@ impl Sidebar {
         if let Some(object) = &opened {
             *selected = Some(object.name.clone());
         }
-        opened
+        opened.map(SidebarEvent::Open).or(event)
     }
 }
 

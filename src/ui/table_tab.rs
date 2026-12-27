@@ -11,10 +11,12 @@ use super::{
     grid::{Grid, GridEvent, Menu},
     insert_dialog::InsertDialog,
     row_panel::row_panel,
+    schema_dialog::SchemaDialog,
     sql_view, with_reader,
 };
 use crate::db::{
     CancelToken, Database,
+    alter::{Change, NewColumn},
     edit::Edit,
     export::{Format, Source},
     query::{self, Browse, Direction, PAGE_SIZE, Page},
@@ -116,6 +118,18 @@ impl TableTab {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The table has a new name now.
+    pub fn renamed(&mut self, name: String) {
+        self.name = name;
+    }
+
+    /// Stops sorting by a column that was renamed or deleted.
+    pub fn column_gone(&mut self, column: &str) {
+        if matches!(&self.browse.sort, Some((name, _)) if name == column) {
+            self.browse.sort = None;
+        }
     }
 
     /// Shows only the rows that match a WHERE expression.
@@ -503,7 +517,7 @@ impl TableTab {
         }
         match self.section {
             Section::Data => self.show_data(ui, shared),
-            Section::Structure => self.show_structure_page(ui),
+            Section::Structure => self.show_structure_page(ui, shared),
             Section::Sql => {
                 let mut sql = self.info.as_ref().map_or("", |info| &info.sql).to_string();
                 sql_view(ui, &mut sql);
@@ -674,7 +688,79 @@ impl TableTab {
         });
     }
 
-    fn show_structure_page(&mut self, ui: &mut Ui<'_>) {
+    /// The buttons that change the table itself.
+    fn show_structure_buttons(&self, ui: &mut Ui<'_>, shared: &mut Shared) {
+        let Some(info) = self.info.as_ref().filter(|_| self.editable()) else {
+            return;
+        };
+        let table = || self.name.clone();
+        let column = self.structure.selected_row();
+        let column = column.and_then(|row| Some(info.columns.get(row)?.name.clone()));
+        let mut form = None;
+        let mut confirm = None;
+        let bar = ui.row().w_fill().px(8).py(4).gap(4).items_center();
+        bar.children(|ui| {
+            let add = ui.button(tr!("schema.add_column")).ghost().small();
+            if add.icon(IconName::Plus).clicked() {
+                form = Some(Change::AddColumn {
+                    table: table(),
+                    column: NewColumn::new("", "TEXT"),
+                });
+            }
+            let rename = ui.button(tr!("schema.rename_column")).ghost().small();
+            let rename = rename.icon(IconName::Edit).disabled(column.is_none());
+            if let (true, Some(column)) = (rename.clicked(), &column) {
+                form = Some(Change::RenameColumn {
+                    table: table(),
+                    column: column.clone(),
+                    name: column.clone(),
+                });
+            }
+            let delete = ui.button(tr!("schema.delete_column")).ghost().small();
+            let delete = delete.icon(IconName::Trash).disabled(column.is_none());
+            if let (true, Some(column)) = (delete.clicked(), &column) {
+                let title = tr!("schema.delete_column_title", name = column);
+                let change = Change::DropColumn {
+                    table: table(),
+                    column: column.clone(),
+                };
+                confirm = Some((title, tr!("risk.drop_column"), change));
+            }
+            ui.spacer();
+            let rename = icon_button(ui, IconName::Edit, tr!("schema.rename_table"));
+            if rename.clicked() {
+                form = Some(Change::RenameTable {
+                    table: table(),
+                    name: table(),
+                });
+            }
+            let delete = icon_button(ui, IconName::Trash, tr!("schema.delete_table"));
+            if delete.clicked() {
+                let title = tr!("schema.delete_table_title", name = self.name);
+                let change = Change::DropTable { table: table() };
+                confirm = Some((title, tr!("risk.drop_object"), change));
+            }
+        });
+        ui.separator();
+        let database = self.database.clone();
+        let dialog = if let Some(change) = form {
+            Dialog::Schema(Box::new(SchemaDialog::new(database, change)))
+        } else if let Some((title, description, change)) = confirm {
+            Dialog::Confirm(Confirm {
+                title,
+                description,
+                sql: Some(change.sql()),
+                confirm: tr!("table.delete"),
+                action: Action::Alter { database, change },
+            })
+        } else {
+            return;
+        };
+        shared.requests.push(Request::Dialog(Box::new(dialog)));
+    }
+
+    fn show_structure_page(&mut self, ui: &mut Ui<'_>, shared: &mut Shared) {
+        self.show_structure_buttons(ui, shared);
         ui.column().fill().children(|ui| {
             self.structure
                 .show(ui, false, Menu::None, &tr!("table.no_columns"));

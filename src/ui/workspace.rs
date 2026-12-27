@@ -15,7 +15,8 @@ use super::{
     dialog::{Action, Confirm, Dialog, Outcome},
     pick_dialog::PickDialog,
     query_tab::QueryTab,
-    sidebar::Sidebar,
+    schema_dialog::SchemaDialog,
+    sidebar::{Sidebar, SidebarEvent},
     sql_view, start_directory,
     table_tab::{TableTab, icon_button},
 };
@@ -23,6 +24,7 @@ use crate::i18n::{self, Language, tr, tr_count};
 use crate::{
     db::{
         ChangeWatch, Database,
+        alter::Change,
         d1::{Address, Remote},
         export,
         local_d1::{self, LocalD1},
@@ -117,6 +119,10 @@ pub struct Workspace {
     dialog: Option<(u64, Box<Dialog>)>,
     /// A change that was confirmed, and the tab it belongs to.
     applying: Option<(u64, Option<Job<Result<()>>>)>,
+    /// A change of a table that was confirmed.
+    altering: Option<Job<(Change, Result<()>)>>,
+    /// The name of a table to open once the schema has been read.
+    open_next: Option<String>,
     /// An export that waits for a file location.
     export: Option<Box<Export>>,
     exporting: Option<Job<Result<String>>>,
@@ -142,6 +148,8 @@ impl Workspace {
             refresh: None,
             dialog: None,
             applying: None,
+            altering: None,
+            open_next: None,
             export: None,
             exporting: None,
             title_changed: false,
@@ -474,6 +482,68 @@ impl Workspace {
         Some(Ok(step))
     }
 
+    // --- Changing tables ---
+
+    fn prompt_new_table(&mut self) {
+        if let Some(database) = self.database.clone() {
+            let dialog = Box::new(SchemaDialog::create_table(database));
+            let request = Request::Dialog(Box::new(Dialog::Schema(dialog)));
+            self.shared.requests.push(request);
+        }
+    }
+
+    /// Follows a change of a table that has just been made.
+    fn altered(&mut self, change: Change) {
+        let tab_of = |tabs: &[WorkspaceTab], table: &str| {
+            tabs.iter()
+                .position(|tab| tab.kind == Some(ObjectKind::Table) && tab.title == *table)
+        };
+        match change {
+            Change::CreateTable { table, .. } => {
+                self.open_next = Some(table.trim().to_owned());
+            }
+            Change::DropTable { table } => {
+                if let Some(ix) = tab_of(&self.tabs, &table) {
+                    self.remove_tab(self.tabs[ix].id);
+                }
+                self.sidebar.clear_selection();
+            }
+            Change::RenameTable { table, name } => {
+                let name = name.trim();
+                if let Some(ix) = tab_of(&self.tabs, &table) {
+                    let tab = &mut self.tabs[ix];
+                    name.clone_into(&mut tab.title);
+                    if let TabView::Table(table) = &mut tab.view {
+                        table.renamed(name.to_owned());
+                    }
+                }
+                self.sidebar.select(name);
+            }
+            Change::RenameColumn { table, column, .. } | Change::DropColumn { table, column } => {
+                if let Some(ix) = tab_of(&self.tabs, &table)
+                    && let TabView::Table(table) = &mut self.tabs[ix].view
+                {
+                    table.column_gone(&column);
+                }
+            }
+            Change::AddColumn { .. } => {}
+        }
+        self.refresh();
+    }
+
+    /// Opens a table that was created just now, once it is in the list.
+    fn open_new_table(&mut self) {
+        let Some(name) = self.open_next.take() else {
+            return;
+        };
+        let mut tables = self.schema.of_kind(ObjectKind::Table);
+        if let Some(object) = tables.find(|object| object.name == name).cloned() {
+            drop(tables);
+            self.sidebar.select(&name);
+            self.open_object(object, None);
+        }
+    }
+
     // --- Tabs ---
 
     /// Shows matching rows of another table in its tab.
@@ -679,9 +749,19 @@ impl Workspace {
             self.found_local_d1(&folder, databases);
         }
         match Job::poll(&mut self.schema_job) {
-            Some(Ok(schema)) if self.schema != schema => self.set_schema(schema),
+            Some(Ok(schema)) => {
+                if self.schema != schema {
+                    self.set_schema(schema);
+                }
+                self.open_new_table();
+            }
             Some(Err(error)) => self.shared.error(&error),
-            _ => {}
+            None => {}
+        }
+        match Job::poll(&mut self.altering) {
+            Some((change, Ok(()))) => self.altered(change),
+            Some((_, Err(error))) => self.shared.error(&error),
+            None => {}
         }
         for tab in &mut self.tabs {
             match &mut tab.view {
@@ -826,6 +906,16 @@ impl Workspace {
         match outcome {
             Outcome::Done => {}
             Outcome::Saved(tab) => self.saved(tab),
+            Outcome::Altered(change) => self.altered(change),
+            Outcome::Confirmed(Action::Alter { database, change }) => {
+                let job = self.shared.run(move || {
+                    let result = database
+                        .connect()
+                        .and_then(|session| change.apply(&session));
+                    (change, result)
+                });
+                self.altering = Some(job);
+            }
             Outcome::OpenLocal(database) => self.open_file(database.path, database.name),
             Outcome::Connect(remote) => self.open_with(move || Ok(Database::d1(remote)), None),
             Outcome::Confirmed(Action::Apply {
@@ -1197,11 +1287,13 @@ impl Workspace {
     fn show_database(&mut self, ui: &mut Ui<'_>) {
         ui.column().fill().children(|ui| {
             let mut width = self.sidebar_width;
-            let mut opened = None;
+            let mut event = None;
             let split = ui.resizable(&mut width).min(160).max(500).min_rest(400);
             let split = split.first(|ui| {
                 ui.column().fill().bg_surface().children(|ui| {
-                    opened = self.sidebar.show(ui, &self.schema);
+                    let database = self.database.as_ref();
+                    let writable = database.is_some_and(|database| !database.read_only());
+                    event = self.sidebar.show(ui, &self.schema, writable);
                 });
             });
             split.second(|ui| {
@@ -1211,8 +1303,10 @@ impl Workspace {
                 self.show_active(ui);
             });
             self.sidebar_width = width;
-            if let Some(object) = opened {
-                self.open_object(object, None);
+            match event {
+                Some(SidebarEvent::Open(object)) => self.open_object(object, None),
+                Some(SidebarEvent::NewTable) => self.prompt_new_table(),
+                None => {}
             }
         });
         ui.separator();
@@ -1374,6 +1468,7 @@ impl Workspace {
             || self.searching.is_some()
             || self.schema_job.is_some()
             || self.applying.is_some()
+            || self.altering.is_some()
             || self.exporting.is_some()
             || step.is_some_and(|step| match step {
                 Step::Wait(until) => *until <= Instant::now(),

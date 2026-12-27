@@ -1,6 +1,7 @@
 //! The database layer. There is no UI code here, so everything can be tested
 //! without opening a window.
 
+pub mod alter;
 pub mod d1;
 pub mod edit;
 pub mod export;

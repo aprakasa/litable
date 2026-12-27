@@ -110,6 +110,7 @@ grid.delete_rows.other: "Excluir %{count} linhas…"
 # Row panel
 row_panel.empty: "Selecione uma linha para ver o conteúdo"
 row_panel.copy: "Copiar valor"
+sidebar.add: "Adicionar uma tabela"
 
 # Sidebar
 sidebar.search: "Buscar tabelas…"
@@ -166,6 +167,27 @@ structure.indexes: "Índices"
 structure.no_indexes: "Nenhum índice"
 structure.relations: "Chaves estrangeiras"
 structure.no_relations: "Nenhuma chave estrangeira"
+
+# Creating and changing tables
+schema.new_table: "Nova tabela…"
+schema.create_title: "Nova tabela"
+schema.create: "Criar"
+schema.table_name: "Nome da tabela"
+schema.column_name: "Nome da coluna"
+schema.another_column: "Outra coluna"
+schema.remove_column: "Remover esta coluna"
+schema.add_column: "Adicionar coluna…"
+schema.add_title: "Adicionar uma coluna a %{table}"
+schema.rename_column: "Renomear coluna…"
+schema.delete_column: "Excluir coluna…"
+schema.delete_column_title: "Excluir a coluna “%{name}”?"
+schema.rename_table: "Renomear tabela…"
+schema.delete_table: "Excluir tabela…"
+schema.delete_table_title: "Excluir a tabela “%{name}”?"
+schema.rename_title: "Renomear “%{name}”"
+schema.rename: "Renomear"
+schema.new_name: "Novo nome"
+schema.no_name: "Digite um nome para a tabela e para cada coluna"
 
 # Query tab
 query.run: "Executar"
