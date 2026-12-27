@@ -752,3 +752,23 @@ fn scrolls_to_the_tab_that_is_shown() {
     harness.click(Role::MenuItemCheckBox, "Query 1");
     assert_eq!(harness.workspace().active_title(), "Query 1");
 }
+
+#[test]
+fn a_new_query_takes_the_number_of_a_closed_one() {
+    let mut harness = Harness::new();
+    let open = |harness: &mut Harness| {
+        harness.press("mod-t");
+        harness.workspace().active_title().to_owned()
+    };
+    for title in ["Query 1", "Query 2", "Query 3"] {
+        assert_eq!(open(&mut harness), title);
+    }
+    harness.click(Role::Tab, "Query 2");
+    harness.press("mod-w");
+    assert_eq!(open(&mut harness), "Query 2");
+    assert_eq!(open(&mut harness), "Query 4");
+    for _ in 0..4 {
+        harness.press("mod-w");
+    }
+    assert_eq!(open(&mut harness), "Query 1");
+}

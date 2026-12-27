@@ -99,7 +99,6 @@ pub struct Workspace {
     tabs: Vec<WorkspaceTab>,
     active: usize,
     next_id: u64,
-    next_query: usize,
     opening: Option<Opening>,
     /// Removed from the recent list if opening it fails.
     forget: Option<PathBuf>,
@@ -127,7 +126,6 @@ impl Workspace {
             tabs: vec![],
             active: 0,
             next_id: 0,
-            next_query: 1,
             opening: None,
             forget: None,
             schema_job: None,
@@ -201,7 +199,6 @@ impl Workspace {
         self.remember_drafts();
         self.tabs.clear();
         self.active = 0;
-        self.next_query = 1;
         self.refresh = None;
         self.schema_job = None;
         self.shared.settings.update(|settings| {
@@ -426,9 +423,21 @@ impl Workspace {
             return;
         };
         let query = QueryTab::new(self.next_id, database, text);
-        let title = tr!("workspace.query_title", number = self.next_query);
-        self.next_query += 1;
+        let title = self.free_query_title();
         self.add_tab(title, None, TabView::Query(Box::new(query)));
+    }
+
+    /// Takes the lowest number that no open query has, so closed ones are used again.
+    fn free_query_title(&self) -> String {
+        let mut number = 1;
+        loop {
+            let title = tr!("workspace.query_title", number = number);
+            let mut queries = self.tabs.iter().filter(|tab| tab.kind.is_none());
+            if !queries.any(|tab| tab.title == title) {
+                return title;
+            }
+            number += 1;
+        }
     }
 
     /// A new query that starts with a SELECT for the table being viewed.
