@@ -1,6 +1,6 @@
 # Litable
 
-[![CI](https://github.com/aprakasa/litable/actions/workflows/ci.yml/badge.svg)](https://github.com/aprakasa/litable/actions/workflows/ci.yml)
+[![Release](https://github.com/aprakasa/litable/actions/workflows/release.yml/badge.svg?event=push)](https://github.com/aprakasa/litable/actions/workflows/release.yml)
 
 A fast, native viewer and editor for **SQLite** files and **Cloudflare D1**
 databases, on Windows, macOS and Linux. Litable is written in Rust with
@@ -188,8 +188,10 @@ missing.
 **Commits** follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 
 **Release**: update `version` in `Cargo.toml`, commit, then push a tag such as
-`v0.2.0`. GitHub Actions builds every package and publishes the release. Run the
-Release workflow by hand to build the packages without publishing them.
+`v0.2.0`. GitHub Actions then runs every check on Windows, macOS and Linux, builds
+the packages, and publishes the release if all of that succeeds. Nothing runs on
+other pushes or on pull requests. To check a branch, run the CI workflow by hand;
+the Release workflow, run by hand, builds the packages without publishing them.
 
 ## Credits
 

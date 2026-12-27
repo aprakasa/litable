@@ -1,5 +1,5 @@
-# Builds every platform. A tag such as v1.2.0 also publishes a release;
-# running it by hand only builds the packages, to try them out.
+# Builds every platform. A tag such as v1.2.0 also runs all checks and publishes a
+# release; running it by hand only builds the packages, to try them out.
 name: Release
 
 on:
@@ -14,6 +14,11 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  check:
+    name: Check
+    if: github.ref_type == 'tag'
+    uses: ./.github/workflows/ci.yml
+
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
@@ -54,7 +59,7 @@ jobs:
   publish:
     name: Publish
     if: github.ref_type == 'tag'
-    needs: build
+    needs: [check, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write

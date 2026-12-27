@@ -1,13 +1,10 @@
+# Checks everything. This runs as part of a release, not on every push; it can
+# also be started by hand for any branch.
 name: CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  workflow_call:
+  workflow_dispatch:
 
 permissions:
   contents: read
