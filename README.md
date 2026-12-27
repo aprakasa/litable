@@ -36,7 +36,7 @@ Packages for each version are on the
 | System | Package |
 | --- | --- |
 | Windows 10 or later | `litable-*-windows-x64.zip` or `windows-arm64.zip` |
-| macOS 11 or later | `litable-*-macos-arm64.zip` (Apple silicon) or `macos-x64.zip` (Intel) |
+| macOS 13 or later | `litable-*-macos-arm64.zip` (Apple silicon) or `macos-x64.zip` (Intel) |
 | Debian 12, Ubuntu 22.04 or later | `litable-*-linux-x64.deb` or `linux-arm64.deb` |
 | Other Linux systems | `litable-*-linux-x64.tar.gz` or `linux-arm64.tar.gz` |
 

@@ -46,7 +46,9 @@ linux() {
     install -D -m 644 -t "$root/usr/share/doc/litable/licenses" "$work/licenses/"*
     tar -C "$work" -czf "dist/$package.tar.gz" "$package"
 
-    # dpkg-shlibdeps finds the libraries the binary links to.
+    # dpkg-shlibdeps finds the libraries the binary links to. CPUI loads those for
+    # windows and keyboards when it starts, and asks fontconfig for the fonts.
+    local loaded="libx11-6, libx11-xcb1, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, fontconfig"
     mkdir -p "$work/shlibs/debian"
     touch "$work/shlibs/debian/control"
     local libraries
@@ -60,7 +62,8 @@ Maintainer: Litable <https://github.com/aprakasa/litable>
 Homepage: https://github.com/aprakasa/litable
 Section: database
 Priority: optional
-Depends: $libraries, libvulkan1
+Depends: $libraries, $loaded
+Recommends: xdg-desktop-portal | zenity | kdialog, fonts-noto-cjk
 Description: A fast, native SQLite and Cloudflare D1 viewer and editor
 CONTROL
     dpkg-deb --build --root-owner-group "$root" "dist/$package.deb"
