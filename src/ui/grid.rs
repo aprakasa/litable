@@ -328,7 +328,7 @@ impl Grid {
                 area.y + (area.h / 2.).max(40.),
             ))
             .w((area.w - 32.).max(0.))
-            .justify_center()
+            .items_center()
             .children(|ui| {
                 ui.text(empty).muted();
             });

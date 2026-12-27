@@ -1142,3 +1142,15 @@ fn only_looks_for_a_new_version_when_asked() {
     harness.click(Role::CheckBox, "Check when Litable starts");
     assert!(harness.workspace().settings().check_updates);
 }
+
+#[test]
+fn an_empty_table_says_so_in_the_middle() {
+    let mut harness = Harness::new();
+    harness.open_table("empty");
+    let labels = harness.window.all(Role::Label);
+    let label = labels.iter().find(|it| it.name() == Some("No rows yet"));
+    let label = label.unwrap().rect();
+    // The table is to the right of the sidebar, which is 240 wide.
+    let middle = (240. + 1200.) / 2.;
+    assert!((label.x + label.w / 2. - middle).abs() < 5., "{label:?}");
+}
