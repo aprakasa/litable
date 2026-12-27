@@ -29,7 +29,8 @@ pub enum Edit {
     Delete {
         table: String,
         key: RowKey,
-        key_values: Vec<Value>,
+        /// The key of each row.
+        rows: Vec<Vec<Value>>,
     },
 }
 
@@ -49,12 +50,20 @@ impl Edit {
         })
     }
 
-    pub fn delete(table: &TableInfo, key_values: Vec<Value>) -> Result<Self> {
+    pub fn delete(table: &TableInfo, rows: Vec<Vec<Value>>) -> Result<Self> {
         Ok(Self::Delete {
             table: table.name.clone(),
             key: key(table)?,
-            key_values,
+            rows,
         })
+    }
+
+    /// How many rows this has to change.
+    fn expected(&self) -> usize {
+        match self {
+            Edit::Delete { rows, .. } => rows.len(),
+            _ => 1,
+        }
     }
 
     /// SQL with `?` in place of the values, and the values themselves.
@@ -94,18 +103,14 @@ impl Edit {
                 );
                 (sql, values.iter().map(|(_, value)| value.clone()).collect())
             }
-            Edit::Delete {
-                table,
-                key,
-                key_values,
-            } => (
-                format!(
-                    "DELETE FROM {} WHERE {}",
-                    quote_identifier(table),
-                    condition(key)
-                ),
-                key_values.clone(),
-            ),
+            Edit::Delete { table, key, rows } => {
+                let condition = match &rows[..] {
+                    [_] => condition(key),
+                    rows => one_of(key, rows.len()),
+                };
+                let sql = format!("DELETE FROM {} WHERE {condition}", quote_identifier(table));
+                (sql, rows.concat())
+            }
         }
     }
 
@@ -138,7 +143,7 @@ impl Edit {
         sql
     }
 
-    /// Runs the change and makes sure it affects exactly one row.
+    /// Runs the change and makes sure it affects exactly the rows it should.
     pub fn apply(&self, session: &mut Session) -> Result<()> {
         let connection = match session {
             Session::File(connection) => connection,
@@ -147,19 +152,29 @@ impl Edit {
         let (sql, values) = self.parts();
         let transaction = connection.transaction()?;
         let changed = transaction.execute(&sql, params_from_iter(values))?;
-        ensure!(changed == 1, tr!("error.row_changed"));
+        ensure!(changed == self.expected(), self.conflict());
         transaction.commit()?;
         Ok(())
     }
 
-    /// The key matches one row at most, so nothing has to be undone.
+    fn conflict(&self) -> String {
+        match self.expected() {
+            1 => tr!("error.row_changed"),
+            _ => tr!("error.rows_changed"),
+        }
+    }
+
+    /// Each key matches one row at most, so nothing has to be undone.
     fn apply_to_d1(&self, client: &Client) -> Result<()> {
         // D1 takes every parameter as text, which would turn the number 2 into
         // '2'. Text itself has to be a parameter, because SQL is limited to
-        // 100 KB.
+        // 100 KB. There can be 100 parameters.
+        const MAX_PARAMETERS: usize = 100;
+        let is_text = |value: &&Value| matches!(value, Value::Text(_));
+        let bind = self.parts().1.iter().filter(is_text).count() <= MAX_PARAMETERS;
         let mut texts = Vec::new();
         let sql = self.with_values(|value| match value {
-            Value::Text(_) => {
+            Value::Text(_) if bind => {
                 texts.push(value.clone());
                 "?".into()
             }
@@ -168,7 +183,7 @@ impl Edit {
         // D1 also counts the rows changed by triggers. This returns only the
         // rows of the statement itself.
         let answer = client.query(&format!("{sql} RETURNING 1"), &texts)?;
-        ensure!(answer.rows.len() == 1, tr!("error.row_changed"));
+        ensure!(answer.rows.len() == self.expected(), self.conflict());
         Ok(())
     }
 }
@@ -186,6 +201,18 @@ fn condition(key: &RowKey) -> String {
         .map(|column| format!("{column} = ?"))
         .collect::<Vec<_>>()
         .join(" AND ")
+}
+
+/// Matches any of `count` keys.
+fn one_of(key: &RowKey, count: usize) -> String {
+    match &key.columns()[..] {
+        [column] => format!("{column} IN ({})", vec!["?"; count].join(", ")),
+        columns => {
+            let row = format!("({})", vec!["?"; columns.len()].join(", "));
+            let rows = vec![row; count].join(", ");
+            format!("({}) IN (VALUES {rows})", columns.join(", "))
+        }
+    }
 }
 
 /// The type chosen in the edit dialog.
@@ -288,7 +315,7 @@ mod tests {
             1
         );
 
-        let delete = Edit::delete(&info, vec![Value::Integer(2)]).unwrap();
+        let delete = Edit::delete(&info, vec![vec![Value::Integer(2)]]).unwrap();
         delete.apply(&mut connection).unwrap();
         assert_eq!(count(&connection, "SELECT count(*) FROM a"), 2);
         // That row no longer exists.
@@ -378,7 +405,7 @@ mod tests {
             "7"
         );
 
-        let delete = Edit::delete(&info, first()).unwrap();
+        let delete = Edit::delete(&info, vec![first()]).unwrap();
         // Locked databases refuse, whoever asks.
         for mut session in [locked.connect().unwrap(), locked.reader().unwrap()] {
             let error = delete.apply(&mut session).unwrap_err();
@@ -388,6 +415,59 @@ mod tests {
         // That row no longer exists.
         assert!(delete.apply(&mut session).is_err());
         assert_eq!(server.text("SELECT group_concat(id) FROM \"what?\""), "2,3");
+    }
+
+    #[test]
+    fn deletes_several_rows_or_none() {
+        let setup = "CREATE TABLE a(x); INSERT INTO a VALUES (1), (2), (3), (4);
+             CREATE TABLE b(k, n, PRIMARY KEY(k, n)) WITHOUT ROWID;
+             INSERT INTO b VALUES ('it''s', 1), ('it''s', 2), ('z', 1);";
+        let temp = TempDatabase::new(setup);
+        let server = FakeCloudflare::start(setup);
+        let remote = Database::d1(FakeCloudflare::remote()).with_read_only(false);
+        for mut session in [temp.database.connect().unwrap(), remote.connect().unwrap()] {
+            let info = TableInfo::load(&session, "a").unwrap();
+            let rows = |ids: &[i64]| ids.iter().map(|id| vec![Value::Integer(*id)]).collect();
+            let edit = Edit::delete(&info, rows(&[1, 3])).unwrap();
+            assert_eq!(edit.preview(), "DELETE FROM \"a\" WHERE rowid IN (1, 3);");
+            edit.apply(&mut session).unwrap();
+            assert_eq!(count(&session, "SELECT sum(x) FROM a"), 6);
+
+            let info = TableInfo::load(&session, "b").unwrap();
+            let key = |text: &str, n| vec![Value::Text(text.into()), Value::Integer(n)];
+            let edit = Edit::delete(&info, vec![key("it's", 2), key("z", 1)]).unwrap();
+            edit.apply(&mut session).unwrap();
+            assert_eq!(count(&session, "SELECT n FROM b"), 1);
+        }
+        assert_eq!(server.text("SELECT group_concat(x) FROM a"), "2,4");
+
+        // One of these is gone, so a file keeps the other.
+        let mut session = temp.database.connect().unwrap();
+        let info = TableInfo::load(&session, "a").unwrap();
+        let rows = vec![vec![Value::Integer(1)], vec![Value::Integer(2)]];
+        assert!(
+            Edit::delete(&info, rows)
+                .unwrap()
+                .apply(&mut session)
+                .is_err()
+        );
+        assert_eq!(count(&session, "SELECT count(*) FROM a"), 2);
+    }
+
+    #[test]
+    fn deletes_many_text_keys_from_d1() {
+        let server = FakeCloudflare::start(
+            "CREATE TABLE a(k TEXT PRIMARY KEY) WITHOUT ROWID;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 150)
+             INSERT INTO a SELECT 'it''s ' || i FROM n;",
+        );
+        let remote = Database::d1(FakeCloudflare::remote()).with_read_only(false);
+        let mut session = remote.connect().unwrap();
+        let info = TableInfo::load(&session, "a").unwrap();
+        let rows = (1..150).map(|i| vec![Value::Text(format!("it's {i}"))]);
+        let edit = Edit::delete(&info, rows.collect()).unwrap();
+        edit.apply(&mut session).unwrap();
+        assert_eq!(server.text("SELECT group_concat(k) FROM a"), "it's 150");
     }
 
     #[test]

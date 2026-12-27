@@ -1,9 +1,11 @@
 //! The data grid shared by table tabs, query results and table structure.
 
+use std::collections::BTreeSet;
+
 use cpui::{Align, IconName, Key, Response, Shortcut, Sort, SortDirection, TableColumn, Ui};
 
 use crate::db::{query::Direction, value::Cell};
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_count};
 
 /// How many rows are measured to guess the column widths.
 const MEASURED_ROWS: usize = 100;
@@ -16,6 +18,8 @@ pub enum GridEvent {
     Activate,
     Delete,
     ToggleRowPanel,
+    /// Go to the row that the selected cell refers to.
+    OpenReference,
 }
 
 /// The commands a right click offers.
@@ -36,8 +40,12 @@ pub struct Grid {
     numeric: Vec<bool>,
     rows: Vec<Vec<Cell>>,
     sort: Option<(usize, Direction)>,
+    /// The row chosen last, and all rows that are selected.
     row: Option<usize>,
+    marked: BTreeSet<usize>,
     column: usize,
+    /// The table that the selected cell refers to.
+    reference: Option<String>,
     scroll_to_top: bool,
     /// The table as it was in the last frame.
     response: Option<Response>,
@@ -87,7 +95,17 @@ impl Grid {
 
     pub fn clear_selection(&mut self) {
         self.row = None;
+        self.marked.clear();
         self.column = 0;
+    }
+
+    /// Only the row chosen last stays selected.
+    pub fn select_one(&mut self) {
+        self.marked = self.row.into_iter().collect();
+    }
+
+    pub fn set_reference(&mut self, table: Option<String>) {
+        self.reference = table;
     }
 
     pub fn scroll_to_top(&mut self) {
@@ -110,6 +128,10 @@ impl Grid {
 
     pub fn selected_row(&self) -> Option<usize> {
         self.row.filter(|row| *row < self.rows.len())
+    }
+
+    pub fn selected_rows(&self) -> Vec<usize> {
+        self.marked.range(..self.rows.len()).copied().collect()
     }
 
     pub fn selected_cell(&self) -> Option<(usize, usize)> {
@@ -181,6 +203,7 @@ impl Grid {
             .row_height(28)
             .h_fill()
             .selected(&mut self.row)
+            .selection(&mut self.marked)
             .column_widths(&mut self.widths)
             .sort(&mut sort)
             .show(|row, ix| {
@@ -248,7 +271,10 @@ impl Grid {
                 self.copy_cell(ui);
             }
             if ui.shortcut_pressed(Shortcut::command('c').shift()) {
-                self.copy_row(ui);
+                self.copy_rows(ui);
+            }
+            if self.reference.is_some() && ui.shortcut_pressed(Shortcut::command('g')) {
+                event = Some(GridEvent::OpenReference);
             }
             if ui.key_pressed(Key::F2) {
                 event = Some(GridEvent::Activate);
@@ -266,8 +292,18 @@ impl Grid {
                 {
                     self.copy_cell(ui);
                 }
-                if ui.menu_item(tr!("grid.copy_row")).clicked() {
-                    self.copy_row(ui);
+                let count = self.marked.len() as u64;
+                if ui.menu_item(tr_count!("grid.copy_rows", count)).clicked() {
+                    self.copy_rows(ui);
+                }
+                if let Some(table) = &self.reference {
+                    let item = ui.menu_item(tr!("grid.open_reference", table = table));
+                    let item = item
+                        .icon(IconName::ArrowRight)
+                        .shortcut(Shortcut::command('g'));
+                    if item.clicked() {
+                        event = Some(GridEvent::OpenReference);
+                    }
                 }
                 ui.menu_separator();
                 if ui.menu_item(tr!("grid.show_row_panel")).clicked() {
@@ -278,7 +314,8 @@ impl Grid {
                     if ui.menu_item(tr!("grid.edit_cell")).clicked() {
                         event = Some(GridEvent::Activate);
                     }
-                    if ui.menu_item(tr!("grid.delete_row")).danger().clicked() {
+                    let delete = ui.menu_item(tr_count!("grid.delete_rows", count));
+                    if delete.danger().clicked() {
                         event = Some(GridEvent::Delete);
                     }
                 }
@@ -305,10 +342,12 @@ impl Grid {
         }
     }
 
-    /// Copies one row separated by tabs, ready to paste into a spreadsheet.
-    fn copy_row(&self, ui: &mut Ui<'_>) {
-        if let Some(row) = self.selected_row() {
-            ui.copy_text(row_text(&self.rows[row]));
+    /// Copies the rows separated by tabs, ready to paste into a spreadsheet.
+    fn copy_rows(&self, ui: &mut Ui<'_>) {
+        let rows = self.selected_rows();
+        if !rows.is_empty() {
+            let rows: Vec<_> = rows.iter().map(|row| row_text(&self.rows[*row])).collect();
+            ui.copy_text(rows.join("\n"));
         }
     }
 }
@@ -328,6 +367,7 @@ fn row_text(row: &[Cell]) -> String {
 impl Grid {
     pub fn select(&mut self, row: usize, column: usize) {
         self.row = Some(row);
+        self.select_one();
         self.column = column;
     }
 

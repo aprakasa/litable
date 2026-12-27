@@ -419,7 +419,25 @@ impl Workspace {
 
     // --- Tabs ---
 
-    fn open_object(&mut self, object: SchemaObject) {
+    /// Shows matching rows of another table in its tab.
+    fn open_rows(&mut self, table: &str, filter: String) {
+        // A foreign key may write the name in another case.
+        let object = self
+            .schema
+            .of_kind(ObjectKind::Table)
+            .find(|object| object.name.eq_ignore_ascii_case(table))
+            .cloned();
+        let Some(object) = object else {
+            let error = anyhow::anyhow!(tr!("error.table_gone", name = table));
+            self.shared.error(&error);
+            return;
+        };
+        self.sidebar.select(&object.name);
+        self.open_object(object, Some(filter));
+    }
+
+    /// `filter` replaces the one of a tab that is already open.
+    fn open_object(&mut self, object: SchemaObject, filter: Option<String>) {
         let Some(database) = self.database.clone() else {
             return;
         };
@@ -430,12 +448,21 @@ impl Workspace {
             .position(|tab| tab.kind == Some(object.kind) && tab.title == object.name);
         if let Some(ix) = existing {
             self.activate(ix);
+            if let (Some(filter), TabView::Table(table)) = (filter, &mut self.tabs[ix].view) {
+                table.show_only(filter, &self.shared);
+            }
             return;
         }
         let title = object.name.clone();
         let view = if object.kind.has_rows() {
             let id = self.next_id;
-            let table = TableTab::new(id, database, object.name, &self.shared);
+            let table = TableTab::new(
+                id,
+                database,
+                object.name,
+                filter.unwrap_or_default(),
+                &self.shared,
+            );
             TabView::Table(Box::new(table))
         } else {
             TabView::Definition(object.sql)
@@ -712,6 +739,7 @@ impl Workspace {
                     self.dialog = Some((self.next_id, dialog));
                 }
                 Request::DataChanged(tab) => self.data_changed(tab),
+                Request::OpenRows { table, filter } => self.open_rows(&table, filter),
                 Request::Export(export) => {
                     let extension = export.format.extension();
                     let name = super::file_name(&export.source.table);
@@ -1111,7 +1139,7 @@ impl Workspace {
             });
             self.sidebar_width = width;
             if let Some(object) = opened {
-                self.open_object(object);
+                self.open_object(object, None);
             }
         });
         ui.separator();

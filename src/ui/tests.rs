@@ -874,3 +874,67 @@ fn clears_the_recent_databases_from_the_menu_and_keeps_the_d1_account() {
     assert!(crate::secrets::load(ACCOUNT).unwrap().is_some());
     assert!(harness.workspace().database().is_some());
 }
+
+#[test]
+fn deletes_and_copies_several_rows() {
+    let mut harness = Harness::new();
+    harness.open_table("products");
+    harness.click(Role::Label, "Coffee");
+    harness.press("shift-down");
+    assert_eq!(harness.table().grid().selected_rows(), [0, 1]);
+    assert_eq!(
+        harness.press("mod-shift-c").as_deref(),
+        Some("1\tCoffee\t15000\n2\tTea\t8000")
+    );
+    harness.key(Key::Delete);
+    assert!(harness.workspace().has_dialog());
+    harness.button("Delete");
+    assert_eq!(harness.cells(1), ["Milk"]);
+    assert_eq!(harness.count("SELECT count(*) FROM products"), 1);
+}
+
+#[test]
+fn a_refresh_keeps_only_rows_that_are_still_there() {
+    let mut harness = Harness::new();
+    harness.open_table("products");
+    harness.select_cell(0, 1);
+    harness.press("mod-a");
+    assert_eq!(harness.table().grid().selected_rows().len(), 3);
+    let sql = "DELETE FROM products WHERE id = 2";
+    harness.temp.connection().execute_batch(sql).unwrap();
+    harness.key(Key::F5);
+    assert!(harness.table().grid().selected_rows().len() <= 1);
+}
+
+#[test]
+fn follows_a_foreign_key() {
+    let mut harness = Harness::new();
+    harness
+        .temp
+        .connection()
+        .execute_batch(
+            "CREATE TABLE sales(id INTEGER PRIMARY KEY, product REFERENCES products, note);
+             INSERT INTO sales(product, note) VALUES (2, 'a'), (3, 'b'), (NULL, 'c');",
+        )
+        .unwrap();
+    harness.key(Key::F5);
+    harness.open_table("sales");
+    harness.select_cell(0, 1);
+    harness.press("mod-g");
+    assert_eq!(harness.workspace().active_title(), "products");
+    assert_eq!(harness.workspace().selected_object(), Some("products"));
+    assert_eq!(harness.cells(1), ["Tea"]);
+
+    // The tab is already open now.
+    harness.open_table("sales");
+    harness.select_cell(1, 1);
+    harness.press("mod-g");
+    assert_eq!(harness.cells(1), ["Milk"]);
+    // NULL and other columns refer to nothing.
+    harness.open_table("sales");
+    for (row, column) in [(2, 1), (0, 2)] {
+        harness.select_cell(row, column);
+        harness.press("mod-g");
+        assert_eq!(harness.workspace().active_title(), "sales");
+    }
+}

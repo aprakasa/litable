@@ -19,7 +19,7 @@ use crate::db::{
     export::{Format, Source},
     query::{self, Browse, Direction, PAGE_SIZE, Page},
     schema::TableInfo,
-    value::{Cell, format_count},
+    value::{Cell, format_count, quote_identifier},
 };
 use crate::i18n::{tr, tr_count};
 
@@ -83,14 +83,18 @@ impl Drop for TableTab {
 }
 
 impl TableTab {
-    pub fn new(id: u64, database: Database, name: String, shared: &Shared) -> Self {
+    pub fn new(id: u64, database: Database, name: String, filter: String, shared: &Shared) -> Self {
+        let browse = Browse {
+            filter: filter.clone(),
+            ..Browse::default()
+        };
         let mut this = Self {
             id,
             database,
             name,
             info: None,
             section: Section::Data,
-            browse: Browse::default(),
+            browse,
             page: 0,
             keys: vec![],
             total: None,
@@ -101,7 +105,7 @@ impl TableTab {
             grid: Grid::default(),
             structure: Grid::default(),
             search: String::new(),
-            filter: String::new(),
+            filter,
             cancel: CancelToken::default(),
             load: None,
             count: None,
@@ -112,6 +116,21 @@ impl TableTab {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Shows only the rows that match a WHERE expression.
+    pub fn show_only(&mut self, filter: String, shared: &Shared) {
+        self.section = Section::Data;
+        self.search.clear();
+        self.filter = filter;
+        self.apply_filters(shared);
+    }
+
+    fn apply_filters(&mut self, shared: &Shared) {
+        self.browse.search = self.search.clone();
+        self.browse.filter = self.filter.clone();
+        self.page = 0;
+        self.refresh(shared);
     }
 
     pub fn focus_table(&mut self) {
@@ -246,10 +265,14 @@ impl TableTab {
         }
         self.error = None;
         // After an edit, the user stays on the same row.
-        let same_row = self.grid.selected_row().is_some_and(|row| {
+        let same = |row: usize| {
             let key = page.keys.get(row);
             key.is_some() && key == self.keys.get(row)
-        });
+        };
+        let same_row = self.grid.selected_row().is_some_and(same);
+        if !self.grid.selected_rows().into_iter().all(same) {
+            self.grid.select_one();
+        }
         self.keys = page.keys;
         let columns: Vec<_> = info
             .columns
@@ -385,20 +408,51 @@ impl TableTab {
         }
     }
 
-    fn delete_row(&self, shared: &mut Shared) {
+    /// What the selected cell refers to: a table, and the rows of it.
+    fn reference(&self) -> Option<(String, String)> {
+        let (row, column) = self.grid.selected_cell()?;
+        let (info, row) = (self.info.as_ref()?, self.grid.rows().get(row)?);
+        let name = &info.columns.get(column)?.name;
+        info.foreign_keys.iter().find_map(|key| {
+            if !key.columns.contains(name) || key.references.len() != key.columns.len() {
+                return None;
+            }
+            let conditions = key.columns.iter().zip(&key.references).map(|(from, to)| {
+                let ix = info
+                    .columns
+                    .iter()
+                    .position(|column| column.name == *from)?;
+                Some(format!("{} = {}", quote_identifier(to), row[ix].literal()?))
+            });
+            let conditions: Vec<_> = conditions.collect::<Option<_>>()?;
+            Some((key.table.clone(), conditions.join(" AND ")))
+        })
+    }
+
+    fn open_reference(&self, shared: &mut Shared) {
+        if let Some((table, filter)) = self.reference() {
+            shared.requests.push(Request::OpenRows { table, filter });
+        }
+    }
+
+    fn delete_rows(&self, shared: &mut Shared) {
         if !self.editable() {
             return;
         }
-        let row = self.grid.selected_row();
-        let key = row.and_then(|row| self.keys.get(row)).cloned();
-        let (Some(info), Some(key)) = (&self.info, key) else {
+        let rows = self.grid.selected_rows();
+        let keys: Vec<_> = rows
+            .iter()
+            .filter_map(|row| self.keys.get(*row).cloned())
+            .collect();
+        let Some(info) = self.info.as_ref().filter(|_| !keys.is_empty()) else {
             return;
         };
-        let Ok(edit) = Edit::delete(info, key) else {
+        let count = keys.len() as u64;
+        let Ok(edit) = Edit::delete(info, keys) else {
             return;
         };
         let confirm = Confirm {
-            title: tr!("table.delete_title", table = self.name),
+            title: tr_count!("table.delete_title", count, table = self.name),
             description: tr!("table.delete_warning"),
             sql: Some(edit.preview()),
             confirm: tr!("table.delete"),
@@ -501,23 +555,20 @@ impl TableTab {
             || (filter.changed() && self.filter.is_empty());
         let applied = self.browse.search == self.search && self.browse.filter == self.filter;
         if submitted || (cleared && !applied) {
-            self.browse.search = self.search.clone();
-            self.browse.filter = self.filter.clone();
-            self.page = 0;
-            self.refresh(shared);
+            self.apply_filters(shared);
         }
     }
 
     fn show_data_buttons(&mut self, ui: &mut Ui<'_>, shared: &mut Shared) {
         let editable = self.editable();
-        let selected = self.grid.selected_row().is_some();
+        let selected = !self.grid.selected_rows().is_empty();
         let insert = icon_button(ui, IconName::Plus, tr!("table.insert_row"));
         if insert.disabled(!editable).clicked() {
             self.insert_row(shared);
         }
-        let delete = icon_button(ui, IconName::Trash, tr!("table.delete_row"));
+        let delete = icon_button(ui, IconName::Trash, tr!("table.delete_rows"));
         if delete.disabled(!editable || !selected).clicked() {
-            self.delete_row(shared);
+            self.delete_rows(shared);
         }
         let export = icon_button(ui, IconName::Download, tr!("table.export"));
         let export = export.disabled(self.info.is_none()).response();
@@ -541,6 +592,8 @@ impl TableTab {
             tr!("table.no_rows")
         };
         let waiting = self.info.is_none() && self.is_loading();
+        let reference = self.reference().map(|(table, _)| table);
+        self.grid.set_reference(reference);
         let event = ui.column().fill().children(|ui| {
             if waiting {
                 ui.column().fill().center().children(|ui| {
@@ -564,7 +617,8 @@ impl TableTab {
         match event {
             Some(GridEvent::Sort(sort)) => self.sort(sort, shared),
             Some(GridEvent::Activate) => self.edit_cell(shared),
-            Some(GridEvent::Delete) => self.delete_row(shared),
+            Some(GridEvent::Delete) => self.delete_rows(shared),
+            Some(GridEvent::OpenReference) => self.open_reference(shared),
             Some(GridEvent::ToggleRowPanel) => self.show_row = !self.show_row,
             None => {}
         }

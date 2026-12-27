@@ -121,6 +121,11 @@ pub enum Request {
     /// This tab changed the data or the schema.
     DataChanged(u64),
     Export(Box<Export>),
+    /// Shows the rows of another table that match a WHERE expression.
+    OpenRows {
+        table: String,
+        filter: String,
+    },
 }
 
 /// An export that waits for a file location.

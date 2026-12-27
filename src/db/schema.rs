@@ -212,8 +212,11 @@ impl TableInfo {
                 vec![table(), Value::Text(tr!("object.expression"))],
             ),
             (
-                "SELECT id, \"table\", \"from\", \"to\", on_update, on_delete
-                 FROM pragma_foreign_key_list(?1) ORDER BY id, seq",
+                // Without column names, the key points at the primary key.
+                "SELECT id, \"table\", \"from\", coalesce(\"to\", (
+                     SELECT name FROM pragma_table_info(link.\"table\") WHERE pk = link.seq + 1
+                 )), on_update, on_delete
+                 FROM pragma_foreign_key_list(?1) AS link ORDER BY id, seq",
                 vec![table()],
             ),
         ])?;
@@ -307,7 +310,7 @@ fn group_foreign_keys(rows: &[Vec<Value>]) -> Vec<ForeignKey> {
         .map(|rows| ForeignKey {
             table: text(&rows[0][1]),
             columns: rows.iter().map(|row| text(&row[2])).collect(),
-            // Without column names, the key points at the primary key.
+            // Empty when the other table does not exist.
             references: rows
                 .iter()
                 .filter_map(|row| optional_text(&row[3]))

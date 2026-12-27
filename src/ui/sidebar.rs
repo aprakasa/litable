@@ -36,6 +36,10 @@ impl Sidebar {
         }
     }
 
+    pub fn select(&mut self, name: &str) {
+        self.selected = Some(name.to_owned());
+    }
+
     pub fn clear_selection(&mut self) {
         self.selected = None;
     }

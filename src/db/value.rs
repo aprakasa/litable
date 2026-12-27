@@ -37,6 +37,17 @@ impl Cell {
         }
     }
 
+    /// The cell as SQL. `None` for NULL, which equals nothing, and for a BLOB, of
+    /// which only the start is known.
+    pub fn literal(&self) -> Option<String> {
+        match self {
+            Cell::Null | Cell::Blob { .. } => None,
+            Cell::Integer(value) => Some(sql_literal(ValueRef::Integer(*value))),
+            Cell::Real(value) => Some(sql_literal(ValueRef::Real(*value))),
+            Cell::Text(text) => Some(sql_literal(ValueRef::Text(text.as_bytes()))),
+        }
+    }
+
     /// One line of text for a grid cell.
     pub fn preview(&self) -> String {
         match self {
