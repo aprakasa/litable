@@ -796,10 +796,13 @@ impl Workspace {
         ui.dropdown_menu(&button).children(|ui| {
             for (dark, label) in [
                 (None, tr!("theme.system")),
-                (Some(false), tr!("theme.light")),
                 (Some(true), tr!("theme.dark")),
+                (Some(false), tr!("theme.light")),
             ] {
-                if menu_choice(ui, label, dark == current) {
+                let item = ui.menu_item(label).icon(theme_icon(dark));
+                // Only the current choice, because `checked` keeps the menu open.
+                let item = item.when(dark == current, |item| item.checked(true));
+                if item.clicked() {
                     chosen = Some(dark);
                 }
             }
