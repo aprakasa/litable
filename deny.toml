@@ -10,6 +10,14 @@ targets = [
     "aarch64-unknown-linux-gnu",
 ]
 
+[advisories]
+ignore = [
+    # On Linux, another program can cut Litable off from D-Bus, so screen readers and
+    # the password store stop working until it is restarted. Nothing is exposed.
+    # CPUI's accessibility library has no release with zbus 6 yet.
+    { id = "RUSTSEC-2026-0724", reason = "no fixed zbus 5, and accesskit_unix still needs it" },
+]
+
 [licenses]
 allow = [
     "0BSD",
