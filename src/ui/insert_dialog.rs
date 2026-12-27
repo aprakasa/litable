@@ -128,7 +128,7 @@ impl InsertDialog {
         }
         match footer(ui, &tr!("insert.save"), false, self.saving.is_some()) {
             Some(true) => submitted = true,
-            Some(false) => return Some(Outcome::Cancelled),
+            Some(false) => return Some(Outcome::Done),
             None => {}
         }
         if submitted {

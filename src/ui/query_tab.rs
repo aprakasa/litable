@@ -12,6 +12,7 @@ use super::{
     Command, Export, Job, Request, SECONDARY_ENTER, Shared, Submit,
     completion::{Suggestion, is_word, suggest},
     dialog::{Action, Confirm, Dialog},
+    favorite_dialog::FavoriteDialog,
     grid::{Grid, GridEvent, Menu},
     row_panel::row_panel,
     table_tab::{export_menu, icon_button},
@@ -257,7 +258,52 @@ impl QueryTab {
         })));
     }
 
-    fn use_history(&mut self, sql: &str) {
+    fn show_favorites(&self, ui: &mut Ui<'_>, shared: &mut Shared, chosen: &mut Option<String>) {
+        let favorites = icon_button(ui, IconName::Star, tr!("favorite.title")).response();
+        let mut removed = None;
+        ui.dropdown_menu(&favorites).children(|ui| {
+            let sql = self.selected_text(ui).trim();
+            let save = ui.menu_item(tr!("favorite.save_as")).icon(IconName::Plus);
+            if save.disabled(sql.is_empty()).clicked() {
+                let dialog = Dialog::Favorite(FavoriteDialog::new(sql.to_owned()));
+                shared.requests.push(Request::Dialog(Box::new(dialog)));
+            }
+            let favorites = &shared.settings.favorites;
+            if favorites.is_empty() {
+                return;
+            }
+            ui.menu_separator();
+            for (name, sql) in favorites {
+                if ui.menu_item(name).description(one_line(sql)).clicked() {
+                    *chosen = Some(sql.clone());
+                }
+            }
+            ui.menu_separator();
+            ui.submenu(tr!("favorite.remove")).children(|ui| {
+                for name in favorites.keys() {
+                    if ui.menu_item(name).icon(IconName::Trash).clicked() {
+                        removed = Some(name.clone());
+                    }
+                }
+            });
+        });
+        if let Some(name) = removed {
+            shared
+                .settings
+                .update(|settings| _ = settings.favorites.remove(&name));
+        }
+    }
+
+    /// The selected part of the editor, or everything.
+    fn selected_text(&self, ui: &Ui<'_>) -> &str {
+        self.editor
+            .and_then(|editor| ui.text_selection(&editor))
+            .and_then(|selection| self.text.get(selection.range()))
+            .filter(|selected| !selected.trim().is_empty())
+            .unwrap_or(&self.text)
+    }
+
+    fn add_query(&mut self, sql: &str) {
         // Added at the end, so whatever is already there is not lost.
         let current = self.text.trim_end();
         let text = match current {
@@ -338,8 +384,9 @@ impl QueryTab {
                     }
                 }
             });
+            self.show_favorites(ui, shared, &mut chosen);
             if let Some(sql) = chosen {
-                self.use_history(&sql);
+                self.add_query(&sql);
             }
             let result = self.results.get(self.selected);
             let exportable = !running && result.is_some_and(|result| result.read_only);

@@ -13,6 +13,7 @@ use super::{
     Command, Export, Job, Request, Shared,
     d1_dialog::D1Dialog,
     dialog::{Action, Confirm, Dialog, Outcome},
+    pick_dialog::PickDialog,
     query_tab::QueryTab,
     sidebar::Sidebar,
     sql_view, start_directory,
@@ -24,6 +25,7 @@ use crate::{
         ChangeWatch, Database,
         d1::{Address, Remote},
         export,
+        local_d1::{self, LocalD1},
         schema::{ObjectKind, Schema, SchemaObject},
         value::{format_bytes, quote_identifier},
     },
@@ -37,6 +39,11 @@ fn file_name(path: &Path) -> String {
         || path.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
     )
+}
+
+fn recent_name(settings: &Settings, path: &Path) -> String {
+    let label = settings.label(path).cloned();
+    label.unwrap_or_else(|| file_name(path))
 }
 
 fn folder(path: &Path) -> String {
@@ -101,6 +108,7 @@ pub struct Workspace {
     active: usize,
     next_id: u64,
     opening: Option<Opening>,
+    searching: Option<Job<(PathBuf, Vec<LocalD1>)>>,
     /// Removed from the recent list if opening it fails.
     forget: Option<PathBuf>,
     schema_job: Option<Job<Result<Schema>>>,
@@ -128,6 +136,7 @@ impl Workspace {
             active: 0,
             next_id: 0,
             opening: None,
+            searching: None,
             forget: None,
             schema_job: None,
             refresh: None,
@@ -156,9 +165,57 @@ impl Workspace {
         ui.show_file_dialog("create", dialog);
     }
 
+    /// Opens a file, or looks for local D1 databases in a folder.
     pub fn open_path(&mut self, path: PathBuf) {
+        if path.is_dir() {
+            self.find_local_d1(path);
+            return;
+        }
+        let label = self.shared.settings.label(&path).cloned();
+        self.open_file(path, label);
+    }
+
+    fn open_file(&mut self, path: PathBuf, label: Option<String>) {
         let missing = (!path.exists()).then(|| path.clone());
-        self.open_with(move || Database::open(path, false), missing);
+        let open = move || {
+            let label = local_d1::name_of(&path).or(label);
+            Ok(Database::open(path, false)?.with_label(label))
+        };
+        self.open_with(open, missing);
+    }
+
+    fn prompt_local_d1(&self, ui: &mut Ui<'_>) {
+        let dialog = FileDialog::open_folder()
+            .title(tr!("local_d1.folder"))
+            .directory(start_directory(self.database.as_ref()));
+        ui.show_file_dialog("local-d1", dialog);
+    }
+
+    fn find_local_d1(&mut self, folder: PathBuf) {
+        let job = self.shared.run(move || {
+            let databases = local_d1::find(&folder);
+            (folder, databases)
+        });
+        self.searching = Some(job);
+    }
+
+    fn found_local_d1(&mut self, folder: &Path, mut databases: Vec<LocalD1>) {
+        match databases.len() {
+            0 => {
+                let folder = folder.display();
+                let error = anyhow::anyhow!(tr!("local_d1.none", folder = folder));
+                self.shared.error(&error);
+            }
+            1 => {
+                let database = databases.remove(0);
+                self.open_file(database.path, database.name);
+            }
+            _ => {
+                let dialog = Dialog::PickLocalD1(PickDialog { databases });
+                let request = Request::Dialog(Box::new(dialog));
+                self.shared.requests.push(request);
+            }
+        }
     }
 
     fn prompt_d1(&mut self) {
@@ -230,7 +287,7 @@ impl Workspace {
         self.clear_tabs();
         self.shared.settings.update(|settings| {
             if let Some(path) = database.path() {
-                settings.remember_database(path);
+                settings.remember_database(path, database.label());
             }
             if let Some(remote) = database.remote() {
                 settings.remember_d1(&remote.address);
@@ -618,6 +675,9 @@ impl Workspace {
             }
             None => {}
         }
+        if let Some((folder, databases)) = Job::poll(&mut self.searching) {
+            self.found_local_d1(&folder, databases);
+        }
         match Job::poll(&mut self.schema_job) {
             Some(Ok(schema)) if self.schema != schema => self.set_schema(schema),
             Some(Err(error)) => self.shared.error(&error),
@@ -691,7 +751,7 @@ impl Workspace {
     }
 
     fn handle_file_dialogs(&mut self, ui: &Ui<'_>) {
-        for key in ["open", "create", "export"] {
+        for key in ["open", "create", "local-d1", "export"] {
             let path = match ui.file_dialog_outcome(key) {
                 Some(FileDialogOutcome::Chosen(paths)) => paths.first().cloned(),
                 Some(FileDialogOutcome::Unavailable) => {
@@ -705,7 +765,7 @@ impl Workspace {
                 continue;
             };
             match key {
-                "open" => self.open_path(path),
+                "open" | "local-d1" => self.open_path(path),
                 "create" => self.open_with(move || Database::create(path), None),
                 _ => self.export_to(path),
             }
@@ -764,8 +824,9 @@ impl Workspace {
         ui.close_dialog(*key);
         self.dialog = None;
         match outcome {
-            Outcome::Cancelled => {}
+            Outcome::Done => {}
             Outcome::Saved(tab) => self.saved(tab),
+            Outcome::OpenLocal(database) => self.open_file(database.path, database.name),
             Outcome::Connect(remote) => self.open_with(move || Ok(Database::d1(remote)), None),
             Outcome::Confirmed(Action::Apply {
                 tab,
@@ -892,6 +953,9 @@ impl Workspace {
             if ui.menu_item(tr!("d1.connect")).clicked() {
                 self.prompt_d1();
             }
+            if ui.menu_item(tr!("local_d1.open")).clicked() {
+                self.prompt_local_d1(ui);
+            }
             if self.database.is_some() {
                 ui.menu_item(tr!("workspace.close_database"))
                     .action(Command::CloseDatabase);
@@ -917,7 +981,8 @@ impl Workspace {
             };
             for recent in recent {
                 heading(ui);
-                let label = format!("{}  {}", file_name(recent), folder(recent));
+                let name = recent_name(settings, recent);
+                let label = format!("{name}  {}", folder(recent));
                 if ui.menu_item(label).clicked() {
                     path = Some(recent.clone());
                 }
@@ -1004,18 +1069,26 @@ impl Workspace {
                         self.prompt_create(ui);
                     }
                 });
-                let connect = ui.button(tr!("d1.connect")).outline();
-                let connect = connect.icon(IconName::Cloud).disabled(opening);
-                if connect.clicked() {
-                    self.prompt_d1();
-                }
+                ui.row().gap(8).children(|ui| {
+                    let connect = ui.button(tr!("d1.connect")).outline();
+                    let connect = connect.icon(IconName::Cloud).disabled(opening);
+                    if connect.clicked() {
+                        self.prompt_d1();
+                    }
+                    let local = ui.button(tr!("local_d1.open")).outline();
+                    let local = local.icon(IconName::Folder).disabled(opening);
+                    if local.tooltip(tr!("local_d1.folder")).clicked() {
+                        self.prompt_local_d1(ui);
+                    }
+                });
                 self.show_recent(ui);
             });
         });
     }
 
     fn show_recent(&mut self, ui: &mut Ui<'_>) {
-        let Settings { recent, d1, .. } = &self.shared.settings;
+        let settings = &self.shared.settings;
+        let Settings { recent, d1, .. } = settings;
         if recent.is_empty() && d1.is_empty() {
             return;
         }
@@ -1032,7 +1105,7 @@ impl Workspace {
             // Nothing is ever selected here.
             let mut selected = usize::MAX;
             for (ix, recent) in recent.iter().enumerate() {
-                let (name, folder) = (file_name(recent), folder(recent));
+                let (name, folder) = (recent_name(settings, recent), folder(recent));
                 // The folder gets the room that the name leaves.
                 let room = 50_usize.saturating_sub(name.chars().count()).max(16);
                 let item = ui.sidebar_item(&mut selected, ix, name);
@@ -1298,6 +1371,7 @@ impl Workspace {
     pub fn is_working(&self) -> bool {
         let step = self.refresh.as_ref().map(|refresh| &refresh.step);
         self.opening.is_some()
+            || self.searching.is_some()
             || self.schema_job.is_some()
             || self.applying.is_some()
             || self.exporting.is_some()

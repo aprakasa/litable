@@ -938,3 +938,71 @@ fn follows_a_foreign_key() {
         assert_eq!(harness.workspace().active_title(), "sales");
     }
 }
+
+#[test]
+fn saves_and_removes_favorite_queries() {
+    let mut harness = Harness::new();
+    harness.press("mod-t");
+    harness.query().set_text("SELECT 1");
+    harness.settle();
+    harness.button("Saved queries");
+    harness.click(Role::MenuItem, "Save this query…");
+    harness.window.type_text("one");
+    harness.key(Key::Enter);
+    assert!(!harness.workspace().has_dialog());
+    let favorites = |harness: &mut Harness| harness.workspace().settings().favorites.clone();
+    assert_eq!(favorites(&mut harness)["one"], "SELECT 1");
+
+    // Choosing it adds it below what is there.
+    harness.query().set_text("SELECT 2");
+    harness.settle();
+    harness.button("Saved queries");
+    harness.click(Role::MenuItem, "one");
+    assert_eq!(harness.query().text(), "SELECT 2;\n\nSELECT 1");
+
+    harness.button("Saved queries");
+    harness.click(Role::MenuItem, "Remove");
+    let items = harness.window.all(Role::MenuItem);
+    let last = items.iter().rfind(|item| item.name() == Some("one"));
+    let area = last.unwrap().rect();
+    harness
+        .window
+        .click_at((area.x + area.w / 2., area.y + area.h / 2.));
+    harness.settle();
+    assert!(favorites(&mut harness).is_empty());
+}
+
+#[test]
+fn opens_a_local_d1_database_from_a_project() {
+    let mut harness = Harness::new();
+    let project = harness.temp.file("project");
+    let state = project.join(".wrangler/state/v3/d1/miniflare-D1DatabaseObject");
+    std::fs::create_dir_all(&state).unwrap();
+
+    harness.workspace().open_path(project.clone());
+    harness.settle();
+    let name = harness.workspace().database().unwrap().name();
+    assert_eq!(name, "test.db", "nothing was found");
+
+    // The hash of the ID "logs-local".
+    let hash = "08b805a94583aa5444e5ebe901e68c5dd4433c5c10b551830616dfda6a691f45";
+    let file = state.join(format!("{hash}.sqlite"));
+    std::fs::copy(harness.temp.path(), &file).unwrap();
+    let config =
+        r#"{ "d1_databases": [{ "database_id": "logs-local", "database_name": "logs" }] }"#;
+    std::fs::write(project.join("wrangler.json"), config).unwrap();
+    harness.workspace().open_path(project.clone());
+    harness.settle();
+    let database = harness.workspace().database().unwrap();
+    assert_eq!(database.name(), "logs");
+    assert_eq!(database.path(), Some(file.as_path()));
+    assert_eq!(harness.workspace().settings().label(&file).unwrap(), "logs");
+
+    // With a second one, the user has to choose.
+    std::fs::copy(&file, state.join("ab.sqlite")).unwrap();
+    harness.workspace().open_path(project);
+    harness.settle();
+    assert!(harness.workspace().has_dialog());
+    harness.button("Unnamed (ab…)");
+    assert_eq!(harness.workspace().database().unwrap().name(), "ab.sqlite");
+}

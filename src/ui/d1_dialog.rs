@@ -170,7 +170,7 @@ impl D1Dialog {
         }
         let connecting = self.connecting.is_some();
         match footer(ui, &tr!("d1.show_databases"), false, connecting) {
-            Some(false) => return Some(Outcome::Cancelled),
+            Some(false) => return Some(Outcome::Done),
             Some(true) => self.connect(shared),
             None if submitted => self.connect(shared),
             None => {}

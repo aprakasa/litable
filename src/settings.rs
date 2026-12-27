@@ -1,6 +1,9 @@
 //! What is remembered between sessions: databases, queries, theme and language.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -13,10 +16,14 @@ const MAX_HISTORY: usize = 200;
 #[serde(default)]
 pub struct Settings {
     pub recent: Vec<PathBuf>,
+    /// The names of recent files that have a better one than their file name.
+    labels: BTreeMap<PathBuf, String>,
     /// Recent Cloudflare D1 databases. Their tokens are kept elsewhere.
     pub d1: Vec<Address>,
     /// The account of the newest D1 database before the list was cleared.
     d1_account: Option<String>,
+    /// Queries saved by the user, by name.
+    pub favorites: BTreeMap<String, String>,
     /// Newest query first.
     pub history: Vec<String>,
     /// `None` follows the system theme.
@@ -70,14 +77,23 @@ impl Settings {
         Ok(())
     }
 
-    pub fn remember_database(&mut self, path: &Path) {
+    pub fn remember_database(&mut self, path: &Path, label: Option<&str>) {
         self.recent.retain(|other| other != path);
         self.recent.insert(0, path.to_path_buf());
         self.recent.truncate(MAX_RECENT);
+        self.labels.retain(|other, _| self.recent.contains(other));
+        if let Some(label) = label {
+            self.labels.insert(path.to_path_buf(), label.to_owned());
+        }
+    }
+
+    pub fn label(&self, path: &Path) -> Option<&String> {
+        self.labels.get(path)
     }
 
     pub fn forget_database(&mut self, path: &Path) {
         self.recent.retain(|other| other != path);
+        self.labels.remove(path);
     }
 
     pub fn remember_d1(&mut self, address: &Address) {
@@ -101,6 +117,7 @@ impl Settings {
     pub fn clear_recent(&mut self) {
         self.d1_account = self.d1_account().cloned();
         self.recent.clear();
+        self.labels.clear();
         self.d1.clear();
     }
 
@@ -165,7 +182,7 @@ mod tests {
     #[test]
     fn clearing_the_list_keeps_the_d1_account() {
         let mut settings = Settings::default();
-        settings.remember_database(Path::new("a.db"));
+        settings.remember_database(Path::new("a.db"), Some("shop"));
         settings.remember_d1(&Address {
             account: "a".into(),
             id: "1".into(),
@@ -175,6 +192,7 @@ mod tests {
         for _ in 0..2 {
             settings.clear_recent();
             assert!(settings.recent.is_empty() && settings.d1.is_empty());
+            assert_eq!(settings.label(Path::new("a.db")), None);
             assert_eq!(settings.d1_account().unwrap(), "a");
         }
         assert_eq!(settings.history, ["SELECT 1"]);
@@ -204,7 +222,7 @@ mod tests {
         assert_eq!(settings.history, ["SELECT 1", "SELECT 2"]);
 
         for ix in 0..MAX_RECENT + 5 {
-            settings.remember_database(Path::new(&format!("{ix}.db")));
+            settings.remember_database(Path::new(&format!("{ix}.db")), None);
         }
         assert_eq!(settings.recent.len(), MAX_RECENT);
         assert_eq!(settings.recent[0], Path::new("14.db"));

@@ -156,7 +156,7 @@ impl EditDialog {
         let save = format!("{}  {SECONDARY_ENTER}", tr!("edit.save"));
         match footer(ui, &save, false, self.saving.is_some()) {
             Some(true) => self.save(shared),
-            Some(false) => return Some(Outcome::Cancelled),
+            Some(false) => return Some(Outcome::Done),
             None => {}
         }
         None

@@ -4,6 +4,7 @@
 pub mod d1;
 pub mod edit;
 pub mod export;
+pub mod local_d1;
 pub mod query;
 pub mod schema;
 pub mod sql;
@@ -51,6 +52,8 @@ pub fn message(error: &anyhow::Error) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Database {
     place: Place,
+    /// A better name than that of the file, for a local D1 database.
+    label: Option<String>,
     read_only: bool,
 }
 
@@ -70,6 +73,7 @@ impl Database {
         let path = std::path::absolute(&path).unwrap_or(path);
         let database = Self {
             place: Place::File(path),
+            label: None,
             read_only,
         };
         database
@@ -93,8 +97,17 @@ impl Database {
     pub fn d1(remote: d1::Remote) -> Self {
         Self {
             place: Place::D1(remote),
+            label: None,
             read_only: true,
         }
+    }
+
+    pub fn with_label(self, label: Option<String>) -> Self {
+        Self { label, ..self }
+    }
+
+    pub fn label(&self) -> Option<&str> {
+        self.label.as_deref()
     }
 
     /// `None` when the database is not a file on this computer.
@@ -114,6 +127,9 @@ impl Database {
     }
 
     pub fn name(&self) -> String {
+        if let Some(label) = &self.label {
+            return label.clone();
+        }
         match &self.place {
             Place::File(path) => path
                 .file_name()
@@ -138,6 +154,7 @@ impl Database {
     pub fn with_read_only(&self, read_only: bool) -> Self {
         Self {
             place: self.place.clone(),
+            label: self.label.clone(),
             read_only,
         }
     }

@@ -1,0 +1,44 @@
+//! The dialog to choose one of several local D1 databases.
+
+use cpui::{IconName, Ui};
+
+use super::dialog::{Outcome, cancel_button};
+use crate::db::local_d1::LocalD1;
+use crate::i18n::tr;
+
+pub struct PickDialog {
+    pub databases: Vec<LocalD1>,
+}
+
+impl PickDialog {
+    pub fn show(&self, ui: &mut Ui<'_>) -> Option<Outcome> {
+        let mut chosen = None;
+        let height = (self.databases.len() as f32 * 52.).min(320.);
+        ui.scroll().w_fill().h(height).gap(4).children(|ui| {
+            for database in &self.databases {
+                ui.key(&database.path, |ui| {
+                    ui.column().w_fill().children(|ui| {
+                        let name = display_name(database);
+                        let button = ui.button(name).ghost().icon(IconName::Database);
+                        if button.tooltip(database.path.display()).clicked() {
+                            chosen = Some(database.clone());
+                        }
+                    });
+                });
+            }
+        });
+        if cancel_button(ui) {
+            return Some(Outcome::Done);
+        }
+        chosen.map(Outcome::OpenLocal)
+    }
+}
+
+/// Files that no configuration mentions only have the start of their hash.
+fn display_name(database: &LocalD1) -> String {
+    database.name.clone().unwrap_or_else(|| {
+        let file = database.path.file_stem().unwrap_or_default();
+        let start: String = file.to_string_lossy().chars().take(12).collect();
+        tr!("local_d1.unknown", file = start)
+    })
+}

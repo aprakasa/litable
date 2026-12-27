@@ -2,14 +2,19 @@
 
 use cpui::Ui;
 
-use super::{Shared, d1_dialog::D1Dialog, edit_dialog::EditDialog, insert_dialog::InsertDialog};
-use crate::db::{Database, d1::Remote, edit::Edit};
+use super::{
+    Shared, d1_dialog::D1Dialog, edit_dialog::EditDialog, favorite_dialog::FavoriteDialog,
+    insert_dialog::InsertDialog, pick_dialog::PickDialog,
+};
+use crate::db::{Database, d1::Remote, edit::Edit, local_d1::LocalD1};
 use crate::i18n::tr;
 
 pub enum Dialog {
     Edit(Box<EditDialog>),
     Insert(InsertDialog),
     D1(D1Dialog),
+    PickLocalD1(PickDialog),
+    Favorite(FavoriteDialog),
     Confirm(Confirm),
 }
 
@@ -40,10 +45,12 @@ pub enum Action {
 
 /// How a dialog ended.
 pub enum Outcome {
-    Cancelled,
+    /// Nothing is left to do, also when the user cancelled.
+    Done,
     /// A tab's data was changed.
     Saved(u64),
     Connect(Remote),
+    OpenLocal(LocalD1),
     Confirmed(Action),
 }
 
@@ -53,6 +60,8 @@ impl Dialog {
             Dialog::Edit(dialog) => dialog.title(),
             Dialog::Insert(dialog) => dialog.title(),
             Dialog::D1(_) => tr!("d1.title"),
+            Dialog::PickLocalD1(_) => tr!("local_d1.choose"),
+            Dialog::Favorite(_) => tr!("favorite.save"),
             Dialog::Confirm(confirm) => confirm.title.clone(),
         };
         let outcome = ui.dialog(key).title(title).children(|ui| {
@@ -60,11 +69,13 @@ impl Dialog {
                 Dialog::Edit(dialog) => dialog.show(ui, shared),
                 Dialog::Insert(dialog) => dialog.show(ui, shared),
                 Dialog::D1(dialog) => dialog.show(ui, shared),
+                Dialog::PickLocalD1(dialog) => dialog.show(ui),
+                Dialog::Favorite(dialog) => dialog.show(ui, shared),
                 Dialog::Confirm(confirm) => confirm.show(ui),
             })
         });
         if ui.dialog_dismissed(key) {
-            return Some(Outcome::Cancelled);
+            return Some(Outcome::Done);
         }
         outcome.flatten()
     }
@@ -78,10 +89,18 @@ impl Confirm {
         }
         match footer(ui, &self.confirm, true, false) {
             Some(true) => Some(Outcome::Confirmed(self.action.clone())),
-            Some(false) => Some(Outcome::Cancelled),
+            Some(false) => Some(Outcome::Done),
             None => None,
         }
     }
+}
+
+/// The only button of a dialog whose contents are the choices.
+pub fn cancel_button(ui: &mut Ui<'_>) -> bool {
+    ui.row().w_fill().justify_end().children(|ui| {
+        let cancel = ui.button(tr!("common.cancel")).outline();
+        cancel.clicked()
+    })
 }
 
 /// The buttons of a dialog. Returns `true` to go on and `false` to cancel.

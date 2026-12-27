@@ -1881,11 +1881,13 @@ dependencies = [
  "cpui-test",
  "csv",
  "dirs",
+ "hmac",
  "keyring",
  "rusqlite",
  "rust-i18n",
  "serde",
  "serde_json",
+ "sha2",
  "ureq",
  "winresource",
 ]
