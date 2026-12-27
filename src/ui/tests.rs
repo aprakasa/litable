@@ -838,3 +838,10 @@ fn a_dialog_keeps_the_database_open() {
     assert!(harness.workspace().has_dialog());
     assert_eq!(harness.workspace().tab_titles().len(), 1);
 }
+
+#[test]
+fn a_long_folder_leaves_room_for_the_name() {
+    use super::workspace::shorten_start;
+    assert_eq!(shorten_start("/home/ana", 9), "/home/ana");
+    assert_eq!(shorten_start("/home/ana/données", 8), "…données");
+}

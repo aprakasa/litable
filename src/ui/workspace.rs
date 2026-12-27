@@ -986,8 +986,12 @@ impl Workspace {
             // Nothing is ever selected here.
             let mut selected = usize::MAX;
             for (ix, recent) in recent.iter().enumerate() {
-                let item = ui.sidebar_item(&mut selected, ix, file_name(recent));
-                if item.badge(folder(recent)).clicked() {
+                let (name, folder) = (file_name(recent), folder(recent));
+                // The folder gets the room that the name leaves.
+                let room = 50_usize.saturating_sub(name.chars().count()).max(16);
+                let item = ui.sidebar_item(&mut selected, ix, name);
+                let item = item.badge(shorten_start(&folder, room));
+                if item.tooltip(recent.display()).clicked() {
                     path = Some(recent.clone());
                 }
             }
@@ -1137,6 +1141,16 @@ fn menu_choice(ui: &mut Ui<'_>, label: impl Display, current: bool) -> bool {
     let item = ui.menu_item(label);
     item.when(current, |item| item.icon(IconName::Check))
         .clicked()
+}
+
+/// Leaves out the start of a long text: the end of a path says the most.
+pub fn shorten_start(text: &str, limit: usize) -> String {
+    let count = text.chars().count();
+    if count <= limit {
+        return text.to_owned();
+    }
+    let end: String = text.chars().skip(count + 1 - limit).collect();
+    format!("…{end}")
 }
 
 /// Shows which theme is chosen, not what it looks like at the moment.
