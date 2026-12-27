@@ -7,6 +7,7 @@ use super::{
     d1_dialog::D1Dialog,
     edit_dialog::EditDialog,
     favorite_dialog::FavoriteDialog,
+    help_dialog::{AboutDialog, show_shortcuts},
     import_dialog::{ImportDialog, ImportJob, Imported},
     insert_dialog::InsertDialog,
     pick_dialog::PickDialog,
@@ -24,6 +25,8 @@ pub enum Dialog {
     PickLocalD1(PickDialog),
     Favorite(FavoriteDialog),
     Confirm(Confirm),
+    Shortcuts,
+    About(AboutDialog),
 }
 
 /// A question before something that cannot be undone.
@@ -82,6 +85,8 @@ impl Dialog {
             Dialog::PickLocalD1(_) => tr!("local_d1.choose"),
             Dialog::Favorite(_) => tr!("favorite.save"),
             Dialog::Confirm(confirm) => confirm.title.clone(),
+            Dialog::Shortcuts => tr!("help.shortcuts"),
+            Dialog::About(_) => tr!("help.about"),
         };
         let outcome = ui.dialog(key).title(title).children(|ui| {
             ui.column().w_fill().gap(12).children(|ui| match self {
@@ -93,6 +98,8 @@ impl Dialog {
                 Dialog::PickLocalD1(dialog) => dialog.show(ui),
                 Dialog::Favorite(dialog) => dialog.show(ui, shared),
                 Dialog::Confirm(confirm) => confirm.show(ui),
+                Dialog::Shortcuts => show_shortcuts(ui),
+                Dialog::About(dialog) => dialog.show(ui, shared),
             })
         });
         if ui.dialog_dismissed(key) {
@@ -119,12 +126,12 @@ impl Confirm {
     }
 }
 
-/// The only button of a dialog whose contents are the choices.
-pub fn cancel_button(ui: &mut Ui<'_>) -> bool {
-    ui.row().w_fill().justify_end().children(|ui| {
-        let cancel = ui.button(tr!("common.cancel")).outline();
-        cancel.clicked()
-    })
+/// The only button of a dialog that has nothing to confirm.
+pub fn close_button(ui: &mut Ui<'_>, label: &str) -> bool {
+    ui.row()
+        .w_fill()
+        .justify_end()
+        .children(|ui| ui.button(label).outline().clicked())
 }
 
 /// The buttons of a dialog. Returns `true` to go on and `false` to cancel.

@@ -1107,3 +1107,30 @@ fn imports_a_csv_file() {
     harness.settle();
     assert!(!harness.workspace().has_dialog());
 }
+
+#[test]
+fn lists_the_shortcuts() {
+    let mut harness = Harness::new();
+    harness.key(Key::F1);
+    assert!(harness.workspace().has_dialog());
+    harness.button("Close");
+    assert!(!harness.workspace().has_dialog());
+}
+
+#[test]
+fn only_looks_for_a_new_version_when_asked() {
+    let mut harness = Harness::new();
+    assert!(!harness.workspace().settings().check_updates);
+    harness.button("Help");
+    harness.click(Role::MenuItem, "About Litable");
+    let news = "Version 999.0.0 is available on the project page";
+    let is_shown = |harness: &mut Harness| {
+        let texts = harness.window.all(Role::Label);
+        texts.iter().any(|text| text.name() == Some(news))
+    };
+    assert!(!is_shown(&mut harness));
+    harness.button("Check for a new version");
+    assert!(is_shown(&mut harness));
+    harness.click(Role::CheckBox, "Check when Litable starts");
+    assert!(harness.workspace().settings().check_updates);
+}

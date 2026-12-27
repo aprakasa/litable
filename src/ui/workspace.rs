@@ -13,6 +13,7 @@ use super::{
     Command, Export, Job, Request, Shared,
     d1_dialog::D1Dialog,
     dialog::{Action, Confirm, Dialog, Outcome},
+    help_dialog::AboutDialog,
     import_dialog::{ImportDialog, ImportJob, Imported},
     pick_dialog::PickDialog,
     query_tab::QueryTab,
@@ -34,6 +35,7 @@ use crate::{
     },
     secrets,
     settings::Settings,
+    updates,
 };
 
 /// The file name comes first, because a long path gets cut off.
@@ -135,6 +137,9 @@ pub struct Workspace {
     export: Option<Box<Export>>,
     exporting: Option<Job<Result<String>>>,
     title_changed: bool,
+    /// Whether the first frame was drawn.
+    started: bool,
+    updating: Option<Job<Result<Option<String>>>>,
 }
 
 impl Workspace {
@@ -162,6 +167,8 @@ impl Workspace {
             export: None,
             exporting: None,
             title_changed: false,
+            started: false,
+            updating: None,
         }
     }
 
@@ -767,6 +774,14 @@ impl Workspace {
 
     /// Takes over what the background threads have finished.
     fn poll(&mut self, ui: &mut Ui<'_>) {
+        if !std::mem::replace(&mut self.started, true) && self.shared.settings.check_updates {
+            self.updating = Some(self.shared.run(updates::newer));
+        }
+        // Without a connection, this can wait until the next time.
+        if let Some(Ok(Some(version))) = Job::poll(&mut self.updating) {
+            let message = tr!("update.available", version = version);
+            self.shared.success(message);
+        }
         match Job::poll(&mut self.opening) {
             Some(Ok((database, schema))) => self.opened(database, schema),
             Some(Err(error)) => {
@@ -860,6 +875,10 @@ impl Workspace {
         }
         if ui.action(Command::PreviousTab) {
             self.step_tab(-1);
+        }
+        if ui.action(Command::ShowShortcuts) {
+            let request = Request::Dialog(Box::new(Dialog::Shortcuts));
+            self.shared.requests.push(request);
         }
         if ui.action(Command::Refresh) {
             self.refresh();
@@ -1040,6 +1059,19 @@ impl Workspace {
                 ui.set_locale(locale(language));
             }
             self.show_theme_menu(ui);
+            self.show_help_menu(ui);
+        });
+    }
+
+    fn show_help_menu(&mut self, ui: &mut Ui<'_>) {
+        let button = icon_button(ui, IconName::Help, tr!("help.title")).response();
+        ui.dropdown_menu(&button).children(|ui| {
+            ui.menu_item(tr!("help.shortcuts"))
+                .action(Command::ShowShortcuts);
+            if ui.menu_item(tr!("help.about")).clicked() {
+                let dialog = Dialog::About(AboutDialog::default());
+                self.shared.requests.push(Request::Dialog(Box::new(dialog)));
+            }
         });
     }
 

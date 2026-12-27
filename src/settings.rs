@@ -29,6 +29,8 @@ pub struct Settings {
     /// `None` follows the system theme.
     pub dark: Option<bool>,
     pub language: Language,
+    /// Whether to ask GitHub for a new version when Litable starts.
+    pub check_updates: bool,
     /// Where to save. `None` keeps everything in memory, which tests rely on.
     #[serde(skip)]
     file: Option<PathBuf>,

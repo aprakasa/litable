@@ -4,6 +4,7 @@ pub mod dialog;
 pub mod edit_dialog;
 pub mod favorite_dialog;
 pub mod grid;
+pub mod help_dialog;
 pub mod import_dialog;
 pub mod insert_dialog;
 pub mod pick_dialog;
@@ -54,6 +55,8 @@ cpui::actions! {
         Refresh = "refresh",
         /// Shows or hides the row panel.
         ToggleRowPanel = "toggle-row-panel",
+        /// Lists the shortcuts.
+        ShowShortcuts = "show-shortcuts",
     }
 }
 
@@ -75,6 +78,7 @@ pub fn keymap() -> Keymap {
         .bind("ctrl-shift-tab", Command::PreviousTab)
         .bind("f5", Command::Refresh)
         .bind("mod-i", Command::ToggleRowPanel)
+        .bind("f1", Command::ShowShortcuts)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

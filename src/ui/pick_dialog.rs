@@ -2,7 +2,7 @@
 
 use cpui::{IconName, Ui};
 
-use super::dialog::{Outcome, cancel_button};
+use super::dialog::{Outcome, close_button};
 use crate::db::local_d1::LocalD1;
 use crate::i18n::tr;
 
@@ -27,7 +27,7 @@ impl PickDialog {
                 });
             }
         });
-        if cancel_button(ui) {
+        if close_button(ui, &tr!("common.cancel")) {
             return Some(Outcome::Done);
         }
         chosen.map(Outcome::OpenLocal)

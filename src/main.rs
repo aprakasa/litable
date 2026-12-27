@@ -2,10 +2,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod db;
+mod http;
 mod i18n;
 mod secrets;
 mod settings;
 mod ui;
+mod updates;
 
 use std::path::PathBuf;
 

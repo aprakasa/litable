@@ -13,16 +13,10 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use rusqlite::types::Value;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value as Json, json};
-use ureq::{
-    Agent,
-    tls::{RootCerts, TlsConfig, TlsProvider},
-};
 
 use super::{CancelToken, sql};
 use crate::i18n::tr;
 
-/// D1 stops a query after 30 seconds, so a longer wait means something is wrong.
-const TIMEOUT: Duration = Duration::from_secs(60);
 /// How often a waiting request checks whether it was cancelled.
 const CANCEL_CHECK: Duration = Duration::from_millis(50);
 /// D1 returns at most 50 MB; as JSON, that can take several times the space.
@@ -304,7 +298,7 @@ fn never_sent(error: &ureq::Error) -> bool {
 
 fn send(url: &str, token: &ApiToken, body: Option<Json>) -> Result<(u16, Vec<u8>), ureq::Error> {
     let authorization = format!("Bearer {}", token.reveal());
-    let agent = agent();
+    let agent = crate::http::agent();
     let mut response = match body {
         Some(body) => agent
             .post(url)
@@ -321,29 +315,6 @@ fn send(url: &str, token: &ApiToken, body: Option<Json>) -> Result<(u16, Vec<u8>
         .limit(MAX_RESPONSE)
         .read_to_vec()?;
     Ok((response.status().as_u16(), body))
-}
-
-fn agent() -> Agent {
-    let provider = if cfg!(target_os = "linux") {
-        TlsProvider::Rustls
-    } else {
-        TlsProvider::NativeTls
-    };
-    Agent::config_builder()
-        .timeout_global(Some(TIMEOUT))
-        // Cloudflare explains errors in the body.
-        .http_status_as_error(false)
-        // A redirect could send the token somewhere else.
-        .max_redirects(0)
-        .user_agent(concat!("litable/", env!("CARGO_PKG_VERSION")))
-        .tls_config(
-            TlsConfig::builder()
-                .provider(provider)
-                .root_certs(RootCerts::PlatformVerifier)
-                .build(),
-        )
-        .build()
-        .new_agent()
 }
 
 fn parameter(value: &Value) -> Result<Json> {
