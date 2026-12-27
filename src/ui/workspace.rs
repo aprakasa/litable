@@ -13,6 +13,7 @@ use super::{
     Command, Export, Job, Request, Shared,
     d1_dialog::D1Dialog,
     dialog::{Action, Confirm, Dialog, Outcome},
+    import_dialog::{ImportDialog, ImportJob, Imported},
     pick_dialog::PickDialog,
     query_tab::QueryTab,
     schema_dialog::SchemaDialog,
@@ -41,6 +42,11 @@ fn file_name(path: &Path) -> String {
         || path.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
     )
+}
+
+fn is_csv(path: &Path) -> bool {
+    let extension = path.extension().unwrap_or_default();
+    extension.eq_ignore_ascii_case("csv") || extension.eq_ignore_ascii_case("tsv")
 }
 
 fn recent_name(settings: &Settings, path: &Path) -> String {
@@ -119,6 +125,8 @@ pub struct Workspace {
     dialog: Option<(u64, Box<Dialog>)>,
     /// A change that was confirmed, and the tab it belongs to.
     applying: Option<(u64, Option<Job<Result<()>>>)>,
+    /// An import whose dialog was closed.
+    importing: Option<ImportJob>,
     /// A change of a table that was confirmed.
     altering: Option<Job<(Change, Result<()>)>>,
     /// The name of a table to open once the schema has been read.
@@ -148,6 +156,7 @@ impl Workspace {
             refresh: None,
             dialog: None,
             applying: None,
+            importing: None,
             altering: None,
             open_next: None,
             export: None,
@@ -249,7 +258,7 @@ impl Workspace {
         if self.opening.is_some() {
             return;
         }
-        if self.has_busy_query() {
+        if self.is_busy() {
             self.shared.error(&anyhow::anyhow!(tr!("error.busy_open")));
             return;
         }
@@ -277,7 +286,7 @@ impl Workspace {
         let Some(database) = &self.database else {
             return;
         };
-        if self.has_busy_query() {
+        if self.is_busy() {
             let title = tr!("workspace.close_title", name = database.name());
             self.confirm_busy(title, Action::CloseDatabase);
         } else {
@@ -345,7 +354,7 @@ impl Workspace {
         let Some(database) = &self.database else {
             return;
         };
-        if self.has_busy_query() {
+        if self.is_busy() {
             self.shared.error(&anyhow::anyhow!(tr!("error.busy_mode")));
             return;
         }
@@ -490,6 +499,30 @@ impl Workspace {
             let request = Request::Dialog(Box::new(Dialog::Schema(dialog)));
             self.shared.requests.push(request);
         }
+    }
+
+    pub fn import_csv(&mut self, path: PathBuf) {
+        let Some(database) = self.database.clone() else {
+            let error = anyhow::anyhow!(tr!("import.no_database"));
+            self.shared.error(&error);
+            return;
+        };
+        if database.read_only() {
+            self.shared.error(&anyhow::anyhow!(tr!("import.locked")));
+            return;
+        }
+        let tables = self.schema.of_kind(ObjectKind::Table);
+        let tables = tables.map(|table| table.name.clone()).collect();
+        let dialog = ImportDialog::new(database, path, tables, &self.shared);
+        let request = Request::Dialog(Box::new(Dialog::Import(Box::new(dialog))));
+        self.shared.requests.push(request);
+    }
+
+    fn imported(&mut self, Imported { table, rows }: Imported) {
+        let message = tr_count!("import.done", rows, table = table);
+        self.shared.success(message);
+        self.open_next = Some(table);
+        self.refresh();
     }
 
     /// Follows a change of a table that has just been made.
@@ -704,10 +737,11 @@ impl Workspace {
         self.focus_active();
     }
 
-    fn has_busy_query(&self) -> bool {
-        self.tabs
-            .iter()
-            .any(|tab| matches!(&tab.view, TabView::Query(query) if query.is_busy()))
+    /// Whether something would be lost by closing the database now.
+    fn is_busy(&self) -> bool {
+        let is_busy =
+            |tab: &WorkspaceTab| matches!(&tab.view, TabView::Query(query) if query.is_busy());
+        self.importing.is_some() || self.tabs.iter().any(is_busy)
     }
 
     /// Query text goes into the history before its tab disappears.
@@ -755,6 +789,11 @@ impl Workspace {
                 }
                 self.open_new_table();
             }
+            Some(Err(error)) => self.shared.error(&error),
+            None => {}
+        }
+        match Job::poll(&mut self.importing) {
+            Some(Ok(imported)) => self.imported(imported),
             Some(Err(error)) => self.shared.error(&error),
             None => {}
         }
@@ -826,12 +865,16 @@ impl Workspace {
             self.refresh();
         }
         if let Some(path) = ui.dropped_files().first().cloned() {
-            self.open_path(path);
+            if is_csv(&path) {
+                self.import_csv(path);
+            } else {
+                self.open_path(path);
+            }
         }
     }
 
     fn handle_file_dialogs(&mut self, ui: &Ui<'_>) {
-        for key in ["open", "create", "local-d1", "export"] {
+        for key in ["open", "create", "local-d1", "import", "export"] {
             let path = match ui.file_dialog_outcome(key) {
                 Some(FileDialogOutcome::Chosen(paths)) => paths.first().cloned(),
                 Some(FileDialogOutcome::Unavailable) => {
@@ -846,6 +889,7 @@ impl Workspace {
             };
             match key {
                 "open" | "local-d1" => self.open_path(path),
+                "import" => self.import_csv(path),
                 "create" => self.open_with(move || Database::create(path), None),
                 _ => self.export_to(path),
             }
@@ -907,6 +951,8 @@ impl Workspace {
             Outcome::Done => {}
             Outcome::Saved(tab) => self.saved(tab),
             Outcome::Altered(change) => self.altered(change),
+            Outcome::Imported(imported) => self.imported(imported),
+            Outcome::Importing(job) => self.importing = Some(job),
             Outcome::Confirmed(Action::Alter { database, change }) => {
                 let job = self.shared.run(move || {
                     let result = database
@@ -1306,6 +1352,13 @@ impl Workspace {
             match event {
                 Some(SidebarEvent::Open(object)) => self.open_object(object, None),
                 Some(SidebarEvent::NewTable) => self.prompt_new_table(),
+                Some(SidebarEvent::ImportCsv) => {
+                    let dialog = FileDialog::open_file()
+                        .title(tr!("import.open"))
+                        .directory(start_directory(self.database.as_ref()))
+                        .filter("CSV", &["csv", "tsv", "txt"]);
+                    ui.show_file_dialog("import", dialog);
+                }
                 None => {}
             }
         });
@@ -1417,7 +1470,7 @@ impl cpui::App for Workspace {
 
     fn close_requested(&mut self, _: Window) -> bool {
         self.remember_drafts();
-        if !self.has_busy_query() {
+        if !self.is_busy() {
             return true;
         }
         let title = tr!("workspace.close_title", name = "Litable");
@@ -1469,6 +1522,7 @@ impl Workspace {
             || self.schema_job.is_some()
             || self.applying.is_some()
             || self.altering.is_some()
+            || self.importing.is_some()
             || self.exporting.is_some()
             || step.is_some_and(|step| match step {
                 Step::Wait(until) => *until <= Instant::now(),

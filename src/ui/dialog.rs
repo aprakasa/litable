@@ -3,8 +3,14 @@
 use cpui::Ui;
 
 use super::{
-    Shared, d1_dialog::D1Dialog, edit_dialog::EditDialog, favorite_dialog::FavoriteDialog,
-    insert_dialog::InsertDialog, pick_dialog::PickDialog, schema_dialog::SchemaDialog,
+    Shared,
+    d1_dialog::D1Dialog,
+    edit_dialog::EditDialog,
+    favorite_dialog::FavoriteDialog,
+    import_dialog::{ImportDialog, ImportJob, Imported},
+    insert_dialog::InsertDialog,
+    pick_dialog::PickDialog,
+    schema_dialog::SchemaDialog,
 };
 use crate::db::{Database, alter::Change, d1::Remote, edit::Edit, local_d1::LocalD1};
 use crate::i18n::tr;
@@ -13,6 +19,7 @@ pub enum Dialog {
     Edit(Box<EditDialog>),
     Insert(InsertDialog),
     Schema(Box<SchemaDialog>),
+    Import(Box<ImportDialog>),
     D1(D1Dialog),
     PickLocalD1(PickDialog),
     Favorite(FavoriteDialog),
@@ -56,6 +63,9 @@ pub enum Outcome {
     Saved(u64),
     /// A table was created or changed.
     Altered(Change),
+    Imported(Imported),
+    /// The dialog was closed before the import finished.
+    Importing(ImportJob),
     Connect(Remote),
     OpenLocal(LocalD1),
     Confirmed(Action),
@@ -67,6 +77,7 @@ impl Dialog {
             Dialog::Edit(dialog) => dialog.title(),
             Dialog::Insert(dialog) => dialog.title(),
             Dialog::Schema(dialog) => dialog.title(),
+            Dialog::Import(dialog) => dialog.title(),
             Dialog::D1(_) => tr!("d1.title"),
             Dialog::PickLocalD1(_) => tr!("local_d1.choose"),
             Dialog::Favorite(_) => tr!("favorite.save"),
@@ -77,6 +88,7 @@ impl Dialog {
                 Dialog::Edit(dialog) => dialog.show(ui, shared),
                 Dialog::Insert(dialog) => dialog.show(ui, shared),
                 Dialog::Schema(dialog) => dialog.show(ui, shared),
+                Dialog::Import(dialog) => dialog.show(ui, shared),
                 Dialog::D1(dialog) => dialog.show(ui, shared),
                 Dialog::PickLocalD1(dialog) => dialog.show(ui),
                 Dialog::Favorite(dialog) => dialog.show(ui, shared),
@@ -84,7 +96,10 @@ impl Dialog {
             })
         });
         if ui.dialog_dismissed(key) {
-            return Some(Outcome::Done);
+            return Some(match self {
+                Dialog::Import(dialog) => dialog.cancel(),
+                _ => Outcome::Done,
+            });
         }
         outcome.flatten()
     }

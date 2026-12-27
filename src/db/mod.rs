@@ -5,6 +5,7 @@ pub mod alter;
 pub mod d1;
 pub mod edit;
 pub mod export;
+pub mod import;
 pub mod local_d1;
 pub mod query;
 pub mod schema;

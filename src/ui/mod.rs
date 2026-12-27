@@ -4,6 +4,7 @@ pub mod dialog;
 pub mod edit_dialog;
 pub mod favorite_dialog;
 pub mod grid;
+pub mod import_dialog;
 pub mod insert_dialog;
 pub mod pick_dialog;
 pub mod query_tab;

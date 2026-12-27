@@ -1078,3 +1078,32 @@ fn changes_a_table_in_its_structure() {
     let buttons = harness.window.all(Role::Button);
     assert!(!buttons.iter().any(|it| it.name() == Some("Add column…")));
 }
+
+#[test]
+fn imports_a_csv_file() {
+    let mut harness = Harness::new();
+    let path = harness.temp.file("products.csv");
+    std::fs::write(&path, "Price;name;note\n9000;Juice;new\n;Water;\n").unwrap();
+    harness.workspace().import_csv(path.clone());
+    harness.settle();
+    // The file's own name is taken.
+    harness.button("Import 2 rows");
+    assert!(!harness.workspace().has_dialog());
+    assert_eq!(harness.table().name(), "products_2");
+    assert_eq!(harness.cells(0), ["9000", "NULL"]);
+
+    // Into the table that exists, where the columns are found by name.
+    harness.workspace().import_csv(path.clone());
+    harness.settle();
+    harness.click(Role::ComboBox, "Target table");
+    harness.click(Role::ListBoxOption, "products");
+    harness.button("Import 2 rows");
+    assert_eq!(harness.table().name(), "products");
+    let price = "SELECT price FROM products WHERE name = 'Juice' AND id = 4";
+    assert_eq!(harness.count(price), 9000);
+
+    harness.workspace().toggle_read_only();
+    harness.workspace().import_csv(path);
+    harness.settle();
+    assert!(!harness.workspace().has_dialog());
+}

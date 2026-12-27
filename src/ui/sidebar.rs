@@ -14,6 +14,7 @@ enum Row {
 pub enum SidebarEvent {
     Open(SchemaObject),
     NewTable,
+    ImportCsv,
 }
 
 #[derive(Default)]
@@ -71,6 +72,10 @@ impl Sidebar {
                 let table = ui.menu_item(tr!("schema.new_table"));
                 if table.icon(IconName::Table).clicked() {
                     event = Some(SidebarEvent::NewTable);
+                }
+                let import = ui.menu_item(tr!("import.open"));
+                if import.icon(IconName::Upload).clicked() {
+                    event = Some(SidebarEvent::ImportCsv);
                 }
             });
             changed
