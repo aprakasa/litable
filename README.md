@@ -4,8 +4,8 @@
 
 A fast, native viewer and editor for **SQLite** files and **Cloudflare D1**
 databases, on Windows, macOS and Linux. Litable is written in Rust with
-[CPUI](https://cpui.io), so there is no browser engine inside. SQLite itself is built in, and nothing else
-needs to be installed.
+[CPUI](https://cpui.io), so there is no browser engine inside and no graphics card
+is needed. SQLite itself is built in, and nothing else needs to be installed.
 
 ![Litable showing a table of products](docs/screenshot.png)
 
@@ -15,10 +15,16 @@ needs to be installed.
   queries. [What is different for D1](#cloudflare-d1)
 - **Browse** tables and views page by page, sort by any column, search every
   column at once, or write your own `WHERE` filter.
-- **Edit** cells, add rows and delete rows. The exact SQL is shown before
-  anything is changed, and every change affects exactly one row.
+- **Edit** cells, add rows, and delete one row or several. The exact SQL is shown
+  before anything is changed, and nothing but the chosen rows changes.
+- **Follow foreign keys** from a cell to the row it points at.
+- **Create and change tables** with a form: add, rename and delete columns, and
+  rename or delete the table.
+- **Import CSV** files into a new table or one that exists. The separator, the
+  header and the types of the columns are detected.
 - **Query** with completion for tables, columns and aliases. Run one statement
-  or the whole script, stop slow queries, and go back through the history.
+  or the whole script, stop slow queries, go back through the history, and save
+  queries by name.
 - **Stay safe**: statements such as a `DELETE` without `WHERE` ask first, an open
   transaction is never lost silently, and read-only mode blocks every change.
 - **Export** tables and full query results to CSV, JSON or SQL.
@@ -56,6 +62,22 @@ command line:
 litable shop.db
 ```
 
+### CSV files
+
+Drop a `.csv` or `.tsv` file on the window while a database is open, or choose
+**Import CSV…** from the **+** above the list of tables. The file has to be UTF-8;
+Excel calls that “CSV UTF-8”. Numbers with leading zeros, such as `007`, stay text.
+
+A SQLite file gets all rows or none. D1 receives large files in several parts, so
+if one of them fails, Litable says how many rows were added before it.
+
+### Local D1
+
+`wrangler dev` keeps its D1 databases in the folder of the project. Choose
+**Open local D1…** from the menu and then that folder, or drop the folder on the
+window. Litable shows the name from the Wrangler configuration. No account or token
+is needed, and nothing is sent to Cloudflare.
+
 ### Cloudflare D1
 
 1. In the Cloudflare dashboard, create an API token with the permission
@@ -71,7 +93,7 @@ databases.
 
 A D1 database opens read-only, even if the token allows more: Litable then only
 sends statements that read. Click **Read only** to allow changes. Every edit shows
-its SQL first and changes exactly one row, and nothing is ever sent twice. If the
+its SQL first, and nothing is ever sent twice. If the
 connection breaks during a change, Litable tells you to check the data, because
 D1 may have made the change anyway. D1 has no transactions across queries, so
 `BEGIN` does not work there.
@@ -91,6 +113,7 @@ Tables and their exports show the exact values.
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl+O` | Open a database |
+| `Ctrl+Shift+N` | Create a database |
 | `Ctrl+T` | New query |
 | `Ctrl+W` | Close the tab, or the database when no tab is open |
 | `Ctrl+Shift+W` | Close the database and all its tabs |
@@ -99,15 +122,20 @@ Tables and their exports show the exact values.
 | `Ctrl+Enter` | Run the selection or the statement at the cursor |
 | `Ctrl+Shift+Enter` | Run the whole script |
 | `Enter` or double-click | Edit the selected cell |
-| `Delete` | Delete the selected row |
+| `Shift` or `Ctrl` with a click, `Shift+↓`, `Ctrl+A` | Select several rows |
+| `Delete` | Delete the selected rows |
 | `Ctrl+C` | Copy the selected cell |
+| `Ctrl+Shift+C` | Copy the selected rows |
+| `Ctrl+G` | Go to the row a foreign key points at |
+| `Ctrl+I` | Show or hide the row panel |
+| `F1` | List the shortcuts |
 
 On macOS, use `Cmd` instead of `Ctrl`, except for switching tabs. `Cmd+Q` quits
 Litable.
 
 ### Settings and privacy
 
-Settings and query history are stored in `litable/settings.json` inside the
+Settings, saved queries and query history are stored in `litable/settings.json` inside the
 configuration directory of your system: `%APPDATA%` on Windows,
 `~/Library/Application Support` on macOS and `~/.config` on Linux.
 
@@ -115,7 +143,9 @@ configuration directory of your system: `%APPDATA%` on Windows,
 recent databases. The databases themselves and a saved API token are kept.
 
 Litable makes no network connections, except to Cloudflare when you open a D1
-database.
+database, and to GitHub if you ask for new versions under **Help → About Litable**.
+Checking whenever Litable starts is off until you turn it on. It sends nothing but
+the version of Litable.
 
 ## Build from source
 
