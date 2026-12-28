@@ -32,6 +32,7 @@ requests, only version tags, so a mistake would not show up until a release.
 | `src/ui/dialog.rs` | Every dialog, its `Outcome`, and the parts they share. |
 | `src/ui/tests.rs` | Operates the real window with clicks and keys. |
 | `locales` | The texts, one file per language. |
+| `site` | The website, plain HTML, CSS and WebGL. `scripts/site.py` puts it together. |
 
 ## Rules that keep data safe
 
@@ -87,6 +88,17 @@ English texts are short and plain: what happened, and what the user can do about
 - `cargo run --features driver` starts the app with empty settings kept in memory.
   It never connects to Cloudflare, only to the address in `LITABLE_D1_API`.
 
+## Website
+
+- `python scripts/site.py` builds `dist/site`. Serve that folder as `/litable/` to look
+  at it.
+- It is written for phones first, in English, without libraries, trackers or files from
+  other servers. Keep Lighthouse at 95 or more for phones, and the layout shift at 0.
+- The script writes the version, the download links and the JSON-LD. The questions and
+  features in the JSON-LD come from the page, so they only have to be changed there.
+- Claims have to be true for the released version. Do not invent ratings or reviews.
+- Every animation needs a still version for `prefers-reduced-motion`.
+
 ## Style
 
 - `unsafe` is forbidden. The lints are in `Cargo.toml`; fix them instead of allowing
@@ -104,4 +116,6 @@ English texts are short and plain: what happened, and what the user can do about
 - Release only when the maintainer asks for it. Pushing a tag such as `v0.4.0` runs
   every check, builds all packages and publishes them. The tag has to match
   `version` in `Cargo.toml`.
+- A release also publishes the website. For changes to the website alone, the maintainer
+  starts the Website workflow by hand.
 - Do not make the workflows run on pushes or pull requests.

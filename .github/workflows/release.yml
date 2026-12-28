@@ -76,3 +76,12 @@ jobs:
           cd dist
           sha256sum -- * > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes -- *
+
+  website:
+    name: Website
+    needs: publish
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/site.yml

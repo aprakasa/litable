@@ -3,10 +3,12 @@
 [![Release](https://github.com/aprakasa/litable/actions/workflows/release.yml/badge.svg?event=push)](https://github.com/aprakasa/litable/actions/workflows/release.yml)
 
 A fast, native viewer and editor for **SQLite** files and **Cloudflare D1**
-databases, on Windows, macOS and Linux. Litable is written in Rust with
-[CPUI](https://cpui.io), so there is no browser engine inside and no graphics card
-is needed. It is a single program of about 12 MB with SQLite built in, and nothing
-else needs to be installed.
+databases, on Windows, macOS and Linux. See it on
+[aprakasa.github.io/litable](https://aprakasa.github.io/litable/).
+
+Litable is written in Rust with [CPUI](https://cpui.io), so there is no browser
+engine inside and no graphics card is needed. It is a single program of about 12 MB
+with SQLite built in, and nothing else needs to be installed.
 
 ![Litable showing a table of products, half in the light and half in the dark theme](docs/screenshot.webp)
 
@@ -195,6 +197,7 @@ cargo deny check   # licenses and known vulnerabilities, needs cargo-deny
 | `src/updates.rs` | Asks GitHub for a new version, when the user wants that. |
 | `src/i18n.rs`, `locales` | Languages and their texts. |
 | `scripts`, `packaging` | Packages for each system. |
+| `site` | The website. `python scripts/site.py` builds it into `dist/site`. |
 
 Every database operation opens its own connection on a background thread, so a
 slow query never freezes the window or another tab. The tests replace Cloudflare
@@ -211,6 +214,9 @@ missing.
 the packages, and publishes the release if all of that succeeds. Nothing runs on
 other pushes or on pull requests. To check a branch, run the CI workflow by hand;
 the Release workflow, run by hand, builds the packages without publishing them.
+
+**Website**: each release publishes it again with the new downloads. To show other
+changes sooner, run the Website workflow by hand.
 
 ## Credits
 
