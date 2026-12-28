@@ -92,8 +92,6 @@ def main():
     shutil.copytree(SITE, OUT, ignore=inlined)
 
     html = (SITE / "index.html").read_text(encoding="utf-8")
-    html = html.replace("{{files}}", f"{REPOSITORY}/releases/download/v{version}/litable-{version}-")
-    html = html.replace("{{version}}", version)
     html = replace(html, "<!-- json-ld -->", structured_data(html, version))
     css = (SITE / "style.css").read_text(encoding="utf-8")
     css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
@@ -101,6 +99,8 @@ def main():
     html = replace(html, '<link rel="stylesheet" href="style.css">', f"<style>{css}</style>")
     script = (SITE / "page.js").read_text(encoding="utf-8")
     html = replace(html, '<script src="page.js"></script>', f"<script>{script}</script>")
+    html = html.replace("{{files}}", f"{REPOSITORY}/releases/download/v{version}/litable-{version}-")
+    html = html.replace("{{version}}", version)
     assert "{{" not in html, "a placeholder is left"
     (OUT / "index.html").write_text(html, encoding="utf-8", newline="\n")
 

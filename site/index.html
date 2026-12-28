@@ -25,6 +25,8 @@
 <script>
 // Before the first paint, so the page never flashes in the wrong theme.
 try { const theme = localStorage.getItem("theme"); if (theme) document.documentElement.dataset.theme = theme; } catch {}
+// Phones and tablets cannot run Litable, so they get a button that sends the link instead.
+if (/Android|iPhone|iPad|Mobile/.test(navigator.userAgent) || (/Mac/.test(navigator.userAgent) && navigator.maxTouchPoints > 1)) document.documentElement.classList.add("phone");
 </script>
 <link rel="stylesheet" href="style.css">
 <!-- json-ld -->
@@ -54,8 +56,12 @@ try { const theme = localStorage.getItem("theme"); if (theme) document.documentE
   <div class="pitch">
     <h1>See inside your SQLite and D1 databases</h1>
     <p class="lead">Litable is a native app to browse, edit and query SQLite files and Cloudflare D1. It is free, about 12 MB, and there is nothing else to install.</p>
-    <p class="actions"><a class="button" href="#download">Download<span id="system"> Litable</span></a>
-    <span class="aside">For Windows, macOS and Linux</span></p>
+    <div class="actions">
+      <a class="button get" id="get" href="#download"><svg class="icon" aria-hidden="true"><use href="#icon-get"/></svg><span>Download Litable</span></a>
+      <button class="button send" type="button"><svg class="icon" aria-hidden="true"><use href="#icon-share"/></svg>Send link to my computer</button>
+      <p class="aside get" id="which">For Windows, macOS and Linux</p>
+      <p class="aside send" role="status">Litable runs on Windows, macOS and Linux. Send the link to yourself, then open it on your computer.</p>
+    </div>
   </div>
   <figure class="scene" id="scene">
     <canvas width="640" height="640" role="img" aria-label="Three layers above each other: a table with one selected cell, the pages it is stored in, and the bytes of the file. A cut moves through them and opens each layer on the next."></canvas>
@@ -147,16 +153,23 @@ try { const theme = localStorage.getItem("theme"); if (theme) document.documentE
   <div class="wrap">
     <h2>Download Litable {{version}}</h2>
     <p>Every package is smaller than 10 MB.</p>
+    <div class="actions send">
+      <button class="button send" type="button"><svg class="icon" aria-hidden="true"><use href="#icon-share"/></svg>Send link to my computer</button>
+      <p class="aside" role="status">Litable runs on a computer, not on a phone.</p>
+    </div>
+    <details class="all" open>
+    <summary>Show all packages</summary>
     <ul class="packages">
       <li data-system="Windows"><strong>Windows 10 or later</strong>
-        <span><a href="{{files}}windows-x64.zip">x64</a> <a href="{{files}}windows-arm64.zip">ARM</a></span></li>
+        <span><a class="button" href="{{files}}windows-x64.zip" aria-label="Download for Windows, x64"><svg class="icon" aria-hidden="true"><use href="#icon-get"/></svg>x64</a> <a class="button" href="{{files}}windows-arm64.zip" aria-label="Download for Windows, ARM"><svg class="icon" aria-hidden="true"><use href="#icon-get"/></svg>ARM</a></span></li>
       <li data-system="macOS"><strong>macOS 13 or later</strong>
-        <span><a href="{{files}}macos-arm64.zip">Apple silicon</a> <a href="{{files}}macos-x64.zip">Intel</a></span></li>
+        <span><a class="button" href="{{files}}macos-arm64.zip" aria-label="Download for macOS, Apple silicon"><svg class="icon" aria-hidden="true"><use href="#icon-get"/></svg>Apple silicon</a> <a class="button" href="{{files}}macos-x64.zip" aria-label="Download for macOS, Intel"><svg class="icon" aria-hidden="true"><use href="#icon-get"/></svg>Intel</a></span></li>
       <li data-system="Linux"><strong>Debian 12, Ubuntu 22.04 or later</strong>
-        <span><a href="{{files}}linux-x64.deb">x64 .deb</a> <a href="{{files}}linux-arm64.deb">ARM .deb</a></span></li>
+        <span><a class="button" href="{{files}}linux-x64.deb" aria-label="Download for Linux, x64 .deb"><svg class="icon" aria-hidden="true"><use href="#icon-get"/></svg>x64 .deb</a> <a class="button" href="{{files}}linux-arm64.deb" aria-label="Download for Linux, ARM .deb"><svg class="icon" aria-hidden="true"><use href="#icon-get"/></svg>ARM .deb</a></span></li>
       <li data-system="Linux"><strong>Other Linux systems</strong>
-        <span><a href="{{files}}linux-x64.tar.gz">x64 .tar.gz</a> <a href="{{files}}linux-arm64.tar.gz">ARM .tar.gz</a></span></li>
+        <span><a class="button" href="{{files}}linux-x64.tar.gz" aria-label="Download for Linux, x64 .tar.gz"><svg class="icon" aria-hidden="true"><use href="#icon-get"/></svg>x64 .tar.gz</a> <a class="button" href="{{files}}linux-arm64.tar.gz" aria-label="Download for Linux, ARM .tar.gz"><svg class="icon" aria-hidden="true"><use href="#icon-get"/></svg>ARM .tar.gz</a></span></li>
     </ul>
+    </details>
     <p>See <a href="https://github.com/aprakasa/litable/releases/tag/v{{version}}">what is new and the checksums</a>, or <a href="https://github.com/aprakasa/litable#build-from-source">build it from source</a>.</p>
   </div>
 </section>
@@ -196,7 +209,9 @@ try { const theme = localStorage.getItem("theme"); if (theme) document.documentE
 <svg width="0" height="0" aria-hidden="true" style="position:absolute"><symbol id="logo" viewBox="64 64 896 896">
   <rect x="64" y="64" width="896" height="896" rx="200" fill="#0f4c5c"/><rect x="224" y="240" width="576" height="128" rx="36" fill="#f4f1de"/>
   <g fill="#5fa8b8"><rect x="224" y="408" width="176" height="96" rx="28"/><rect x="440" y="408" width="360" height="96" rx="28"/><rect x="224" y="544" width="176" height="96" rx="28"/><rect x="224" y="680" width="176" height="96" rx="28"/><rect x="440" y="680" width="360" height="96" rx="28"/></g>
-  <rect x="440" y="544" width="360" height="96" rx="28" fill="#ffb703"/></symbol></svg>
+  <rect x="440" y="544" width="360" height="96" rx="28" fill="#ffb703"/></symbol>
+  <symbol id="icon-get" viewBox="0 0 24 24"><path d="M12 3.5v11M7 10l5 5 5-5M4.5 17v1.5a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V17"/></symbol>
+  <symbol id="icon-share" viewBox="0 0 24 24"><path d="M12 15V3M7.5 7.5 12 3l4.5 4.5M8 11H6a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6a2 2 0 0 0-2-2h-2"/></symbol></svg>
 <script src="page.js"></script>
 </body>
 </html>

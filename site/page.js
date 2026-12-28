@@ -30,13 +30,48 @@
   });
   darkSystem.addEventListener("change", refresh);
 
-  // The computer in front of the visitor. Phones cannot run Litable.
+  // On a phone: send the link of this page
+  const phone = root.classList.contains("phone");
+  if (phone) find(".all").open = false;
+  for (const button of document.querySelectorAll(".button.send")) {
+    const note = button.parentElement.querySelector('[role="status"]');
+    button.addEventListener("click", async () => {
+      const url = find('link[rel="canonical"]').href;
+      try {
+        if (navigator.share) return await navigator.share({ title: "Litable", url });
+      } catch (error) {
+        // The visitor closed the menu.
+        if (error.name === "AbortError") return;
+      }
+      try {
+        await navigator.clipboard.writeText(url);
+        note.textContent = "The link is copied. Paste it into a message to yourself, then open it on your computer.";
+      } catch {
+        note.textContent = `Open this address on your computer: ${url.replace("https://", "")}`;
+      }
+    });
+  }
+
+  // On a computer: offer the package for it
   const agent = navigator.userAgent;
-  const system = /Android|iPhone|iPad|Mobile/.test(agent) ? null
-    : /Windows/.test(agent) ? "Windows" : /Mac/.test(agent) ? "macOS" : /Linux|X11/.test(agent) ? "Linux" : null;
+  const system = phone ? null : /Windows/.test(agent) ? "Windows" : /Mac/.test(agent) ? "macOS" : /Linux|X11/.test(agent) ? "Linux" : null;
   if (system) {
-    find("#system").textContent = ` for ${system}`;
-    find(`.packages [data-system="${system}"]`).classList.add("yours");
+    const get = find("#get"), which = find("#which"), row = find(`.packages [data-system="${system}"]`);
+    const [common, other] = row.querySelectorAll("a");
+    get.querySelector("span").textContent = `Download for ${system}`;
+    row.classList.add("yours");
+    const offer = (link) => {
+      get.href = link.href;
+      which.innerHTML = `${link.textContent.trim()}, version {{version}}. <a href="#download">Other packages</a>`;
+    };
+    // Only Windows has one usual choice. A browser on a Mac often hides its processor.
+    if (system === "Windows") offer(common);
+    if (system !== "Linux") {
+      navigator.userAgentData?.getHighEntropyValues(["architecture"]).then(({ architecture }) => {
+        const arm = system === "Windows" ? other : common, intel = system === "Windows" ? common : other;
+        if (architecture) offer(architecture === "arm" ? arm : intel);
+      }).catch(() => {});
+    }
   }
 
   // Light and dark side by side

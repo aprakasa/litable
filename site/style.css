@@ -58,20 +58,33 @@ main > section { padding-block: clamp(3.25rem, 9vw, 6rem); }
 .skip { position: absolute; left: 1rem; top: -4rem; z-index: 5; padding: 0.6rem 1rem; background: var(--amber); color: #0a2c36; border-radius: 0.5rem; }
 .skip:focus { top: 1rem; }
 
+/* A button is a thick plate, like the layers of the picture, and goes down when pressed. */
 .button {
-  display: inline-block;
-  padding: 0.8rem 1.4rem;
+  --edge: #b27c00;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.7rem;
+  min-height: 3.5rem;
+  padding: 0.7rem 1.75rem;
   border: 0;
-  border-radius: 0.7rem;
+  border-radius: 0.8rem;
   background: var(--amber);
+  box-shadow: 0 0.35rem 0 var(--edge);
   color: #0a2c36;
   font: inherit;
+  font-size: 1.1rem;
   font-weight: 600;
+  line-height: 1.2;
   text-decoration: none;
   cursor: pointer;
+  transition: transform 0.1s, box-shadow 0.1s;
 }
 .button:hover { background: #ffc533; }
-.button:disabled { background: light-dark(#cbdde1, #17414d); color: light-dark(#4c6b74, #8fb0b8); cursor: default; }
+.button:active { transform: translateY(0.25rem); box-shadow: 0 0.1rem 0 var(--edge); }
+.button:disabled { --edge: light-dark(#a9c2c8, #0c303a); background: light-dark(#cbdde1, #17414d); color: light-dark(#4c6b74, #8fb0b8); cursor: default; transform: none; }
+.icon { flex: none; width: 1.5rem; height: 1.5rem; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+:root:not(.phone) .send, .phone .get { display: none; }
 .plain { padding: 0.8rem 1rem; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; border-radius: 0.7rem; }
 .plain:not(:disabled):hover { text-decoration: underline; }
 .plain:disabled { opacity: 0; }
@@ -91,7 +104,8 @@ main > section { padding-block: clamp(3.25rem, 9vw, 6rem); }
 main > .hero { display: grid; gap: 1.5rem; padding-block: clamp(1.5rem, 6vw, 3rem) 1rem; }
 .pitch { display: grid; gap: 1.4rem; align-content: center; }
 .lead { font-size: clamp(1.1rem, 4.4vw, 1.3rem); line-height: 1.5; color: var(--soft); max-width: 34ch; }
-.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem 1.1rem; }
+.actions { display: grid; gap: 1.1rem; max-width: 26rem; }
+.actions .button { width: 100%; min-height: 4rem; font-size: 1.2rem; }
 .aside { color: var(--soft); font-size: 0.95rem; }
 .scene { position: relative; margin-inline: -1.25rem; container-type: inline-size; }
 .scene canvas, .scene img { display: block; width: 100%; height: auto; aspect-ratio: 1; }
@@ -165,10 +179,16 @@ main > .hero { display: grid; gap: 1.5rem; padding-block: clamp(1.5rem, 6vw, 3re
 .packages { display: grid; gap: 0.5rem; list-style: none; }
 .packages li { display: grid; gap: 0.7rem; padding: 1.1rem; border-radius: 0.9rem; background: #1d6072; }
 .packages strong { font-weight: 600; font-size: 1.1rem; }
-.packages span { display: flex; flex-wrap: wrap; gap: 0.5rem; }
-.packages a { padding: 0.65rem 1.1rem; border-radius: 0.6rem; background: #0a3f4d; text-decoration: none; }
-.packages a:hover { background: #062a34; }
-.packages .yours { background: var(--amber); color: #0a2c36; }
+.packages span { display: flex; flex-wrap: wrap; gap: 0.9rem 0.7rem; padding-bottom: 0.3rem; }
+.download .aside { color: #cfe3e8; }
+.download .button { color: #0a2c36; }
+.packages .button { --edge: #a5a28c; flex: 1 1 0; background: var(--ivory); white-space: nowrap; padding-inline: 1rem; }
+.packages .button:hover { background: #fff; }
+.all summary { padding-block: 0.8rem; font-weight: 500; cursor: pointer; }
+:root:not(.phone) .all summary { display: none; }
+.packages .yours { background: #2f7f90; }
+.packages .yours .button { --edge: #b27c00; background: var(--amber); }
+.packages .yours .button:hover { background: #ffc533; }
 
 /* Questions */
 .questions { display: grid; gap: 1.5rem; }
@@ -187,7 +207,7 @@ footer p + p a { margin-right: 1rem; }
 }
 @media (min-width: 700px) {
   .compare { margin-right: 0; border-radius: 0.9rem; }
-  .packages li { grid-template-columns: 1fr auto; align-items: center; padding-inline: 1.5rem; }
+  .packages li { grid-template-columns: 1fr 26rem; align-items: center; padding-inline: 1.5rem; }
   .sheet dl > div { grid-template-columns: 28% 1fr; }
   .sheet dt { font-size: 1.2rem; }
   .demo th, .demo td { padding-inline: 1.1rem; }
