@@ -1,2 +1,84 @@
+# Builds
 /target
 /dist
+*.pdb
+*.rs.bk
+
+# Pictures of the tests, which differ between systems
+/tests/snapshots
+
+# Python, for the scripts
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Databases, which may hold private data
+*.db
+*.db3
+*.sqlite
+*.sqlite3
+*-journal
+*-shm
+*-wal
+.wrangler/
+
+# Secrets
+.env
+.env.*
+!.env.example
+.dev.vars
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Windows
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+[Dd]esktop.ini
+$RECYCLE.BIN/
+*.lnk
+*.stackdump
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+Icon[]
+.Spotlight-V100
+.Trashes
+.fseventsd
+.TemporaryItems
+.DocumentRevisions-V100
+.VolumeIcon.icns
+.com.apple.timemachine.donotpresent
+__MACOSX/
+
+# Linux
+*~
+.directory
+.Trash-*
+.fuse_hidden*
+.nfs*
+
+# Editors and tools
+.idea/
+.vscode/
+.vs/
+.zed/
+*.iml
+*.sublime-workspace
+*.sw[a-p]
+.claude/settings.local.json
+CLAUDE.local.md
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak
+*.orig
+*.rej
